@@ -6,6 +6,7 @@ EPS = (4, 8, 16, 32, 64)
 SIZES = (1024, 1536, 2048, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 12288)
 BS = (1, 8, 16, 32, 64)
 LARGE_BS = (96, 128, 256, 512, 1024, 2048)
+MULTINODE_LARGE_BS = (2048, 4096)
 POD_TOTALS = (8, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 12288, 16384, 32768)
 TOPK = (6, 8, 12, 16)
 BATCHES = (8, 16, 32, 64)
@@ -14,7 +15,7 @@ CQ_INTERVAL = 8
 
 def loads(ep):
     products = defaultdict(list)
-    for bs in (BS + LARGE_BS if ep in (4, 8) else BS):
+    for bs in BS + (LARGE_BS if ep in (4, 8) else MULTINODE_LARGE_BS):
         for k in TOPK:
             products[bs * k].append((bs, k))
     return dict(sorted(products.items()))
@@ -34,7 +35,7 @@ def count(ep, total, src, dst):
 def modes(ep):
     if ep in (4, 8):
         return ("mte", "urma-mesh", "urma-hybrid")
-    return ("mte", "mte-group32", "urma") if ep == 64 else ("mte", "urma")
+    return ("mte", "mte-group32", "urma", "urma-group32") if ep == 64 else ("mte", "urma")
 
 
 RAILS = ("mesh", "clos6", "clos2")
@@ -81,13 +82,16 @@ def schedule(ep, total, rank, cores, mode):
     for delta in range(1, ep):
         peer = rank ^ delta
         n = count(ep, total, rank, peer)
+        # XOR distances 1..31 stay in this rank's half. Ascending delta
+        # also places each URMA owner's intra-group span before its inter-group span.
+        phase = int(mode.endswith("-group32") and delta >= 32)
         if urma:
             rails = paths(mode, rank, peer)
             sizes = split_hybrid(n, ep, rank, peer) if mode == "urma-hybrid" else [n]
             first = 0
             for rail, size in zip(rails, sizes):
                 if size:
-                    work[(delta - 1) % lanes].append(Span(peer, first, size, 0, RAILS.index(rail)))
+                    work[(delta - 1) % lanes].append(Span(peer, first, size, phase, RAILS.index(rail)))
                 first += size
             continue
         q, rem = divmod(n, cores)
@@ -95,7 +99,6 @@ def schedule(ep, total, rank, cores, mode):
         for offset in range(cores):
             length = q + (offset < rem)
             if length:
-                phase = int(mode == "mte-group32" and delta >= 32)
                 work[(cursor + offset) % cores].append(Span(peer, first, length, phase))
             first += length
         cursor = (cursor + rem) % cores
@@ -113,7 +116,8 @@ def round_stats(samples, sent):
         raise ValueError("invalid device samples")
     maxima = [max(row) for row in samples]
     ranges = [max(row) - min(row) for row in samples]
+    card_rates = [nbytes / (1000 * mean(times)) for nbytes, times in zip(sent, zip(*samples))]
     return dict(mean_rank_us=mean(mean(row) for row in samples),
                 mean_slowest_us=mean(maxima), mean_range_us=mean(ranges),
                 round_range_us=ranges, round_max_us=maxima,
-                aggregate_payload_GBs=sum(sent) / (1000 * mean(maxima)))
+                mean_card_payload_GBs=mean(card_rates), aggregate_payload_GBs=sum(sent) / (1000 * mean(maxima)))

@@ -1,9 +1,11 @@
 import unittest
 import tempfile
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from bench import accounting, cases, doorbells, encode, qualify, read_samples, submit_sweep, validate_hosts
+from bench import accounting, cases, create_window, doorbells, encode, payload_stride, qualify, read_samples, submit_sweep, validate_hosts
 from plan import BATCHES, BS, EPS, POD_TOTALS, RAILS, SIZES, TOPK, count, loads, modes, paths, round_stats, schedule
 from topology import resolve
 
@@ -32,11 +34,16 @@ class TrafficTests(unittest.TestCase):
 
     def test_grid(self):
         aliases = [pair for group in loads(16).values() for pair in group]
-        self.assertCountEqual(aliases, [(b, k) for b in BS for k in TOPK])
-        self.assertLessEqual(max(b for b, _ in aliases), 64)
+        self.assertCountEqual(aliases, [(b, k) for b in (*BS, 2048, 4096) for k in TOPK])
         args = SimpleNamespace(mode=None, total=None, sizes=None, batch=BATCHES, seed=17)
         grids = [cases(args, ep) for ep in EPS]
-        self.assertEqual(list(map(len, grids)), [1287, 1287, 770, 770, 924])
+        self.assertEqual(list(map(len, grids)), [1287, 1287, 1100, 1100, 2200])
+        for ep, grid in zip(EPS[2:], grids[2:]):
+            for mode in modes(ep):
+                self.assertEqual({t for m, t, _, _ in grid if m == mode}, set(loads(ep)))
+                for bs in (2048, 4096):
+                    for k in TOPK:
+                        self.assertIn((bs, k), loads(ep)[bs*k])
         for grid in grids[:2]:
             self.assertEqual({total for _, total, _, _ in grid}, set(POD_TOTALS))
         for grid in grids:
@@ -70,7 +77,7 @@ class TrafficTests(unittest.TestCase):
                             for s in spans:
                                 owners[s.peer].add(core)
                                 edges[s.peer].append((s.first, s.count))
-                                if mode == "mte-group32":
+                                if mode.endswith("-group32"):
                                     self.assertEqual(s.phase, int(rank // 32 != s.peer // 32))
                         for p, spans in enumerate(edges):
                             row = 0
@@ -117,6 +124,32 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(len(accepted), 4)
         self.assertEqual(qualify(grid, {"urma": (69, 9)}), (grid, {}))
 
+    def test_group32_changes_only_urma_phase(self):
+        for rank in range(64):
+            for total in loads(64):
+                baseline = schedule(64, total, rank, 32, "urma")
+                grouped = schedule(64, total, rank, 32, "urma-group32")
+                self.assertEqual([[replace(s, phase=0) for s in worker] for worker in grouped], baseline)
+                for worker in grouped:
+                    self.assertEqual([s.phase for s in worker],
+                                     sorted(int(s.peer // 32 != rank // 32) for s in worker))
+        grouped = schedule(64, 65536, 63, 32, "urma-group32")
+        self.assertEqual([[s.phase for s in worker] for worker in grouped], [[0, 1]] * 31 + [[1]])
+        for ep in (4, 8, 16, 32):
+            with self.assertRaises(ValueError):
+                schedule(ep, 1024, 0, 32, "urma-group32")
+
+    def test_large_window(self):
+        core = Mock()
+        for ep in (16, 32, 64):
+            capacity = 2 * ep * payload_stride(4096 * 16, 12 * 1024, ep)
+            self.assertEqual(capacity, 1536 << 20)
+            create_window(core, 0, ep, capacity, "tcp://127.0.0.1:29630", 300)
+            core.Runtime.assert_called_with(0, ep, capacity, "tcp://127.0.0.1:29630", 300, False)
+        core.create_megamoe_runtime.assert_not_called()
+        create_window(core, 0, 16, 1 << 30, "tcp://127.0.0.1:29630", 300)
+        core.create_megamoe_runtime.assert_called_once()
+
     def test_rank_ranges(self):
         # The slow rank changes between rounds; averaging ranks first loses the range.
         r = round_stats([[1, 3], [5, 1]], [2000, 2000])
@@ -124,6 +157,7 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual(r["mean_range_us"], 3)
         self.assertEqual(r["mean_slowest_us"], 4)
         self.assertEqual(r["aggregate_payload_GBs"], 1)
+        self.assertAlmostEqual(r["mean_card_payload_GBs"], 5/6)
 
     def test_eid_selection(self):
         def entry(n, ports):

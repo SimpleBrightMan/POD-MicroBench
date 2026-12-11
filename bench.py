@@ -126,6 +126,14 @@ def payload_stride(total, size, ep):
     return ((total + ep - 1) // ep) * size
 
 
+def create_window(core, rank, ep, capacity, endpoint, timeout):
+    # MegaMoE's MTE factory caps its workspace at 1 GiB. The general MTE
+    # runtime supports the same single SHMEM allocation for larger sweeps.
+    if capacity > (1 << 30):
+        return core.Runtime(rank, ep, capacity, endpoint, timeout, False)
+    return core.create_megamoe_runtime(rank, ep, capacity, endpoint, timeout)
+
+
 def submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, enqueue):
     dist.all_reduce(token, group=hccl_group)
     torch.npu.synchronize()
@@ -180,6 +188,9 @@ def run(args):
     core = require_native("POD-MicroBench")
     import _pod
 
+    if "urma-group32" in selected and not getattr(_pod, "supports_urma_group32", False):
+        raise RuntimeError("urma-group32 needs the updated native kernel; rebuild without --skip-build")
+
     torch.empty(1, device="npu")  # establish the ACL context before opening SHMEM
     physical = _machine.physical_device()
     detected = _machine.detect_physical(physical, args.rootinfo)
@@ -209,7 +220,7 @@ def run(args):
     alignment = 2 << 20
     capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
     half = capacity // 2
-    session = core.create_megamoe_runtime(rank, ep, capacity, endpoint, args.timeout)
+    session = create_window(core, rank, ep, capacity, endpoint, args.timeout)
     base = core.megamoe_workspace_address(session)
     stream = torch.npu.current_stream().npu_stream
 
@@ -375,8 +386,10 @@ def main():
         for mode, total, size, batch in cases(args, ep):
             work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode)
             calls, by_path = accounting(work, mode.startswith("urma"))
+            phase_calls = [sum(s.count for spans in work for s in spans if s.phase == phase)
+                           for phase in range(2 if mode.endswith("-group32") else 1)]
             print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads(ep)[total],
-                                  bytes_per_call=size, core_calls=calls, doorbell_batch=batch,
+                                  bytes_per_call=size, core_calls=calls, phase_calls=phase_calls, doorbell_batch=batch,
                                   wqes_per_doorbell=doorbells(work, batch), path_bytes={p:n*size for p,n in by_path.items()})))
     else:
         run(args)

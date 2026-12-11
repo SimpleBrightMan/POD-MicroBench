@@ -6,14 +6,14 @@ Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从�
 
 | 项 | 默认取值 |
 | --- | --- |
-| 每 rank 的 BS | EP4/8 覆盖至 2048；EP16/32/64 覆盖至 64 |
+| 每 rank 的 BS | EP4/8 覆盖至 2048。EP16/32/64 测 1、8、16、32、64、2048、4096 |
 | TopK | 6、8、12、16 |
 | 每次写的 KiB（1024 B） | 1、1.5、2、3、3.5、4、5、6、8、10、12 |
 | EP | 4、8、16、32、64，EP4 在单机选 4 卡，其余每机 8 卡 |
 | URMA 每次 doorbell 的 WQE 上限 | 8、16、32、64，末批按实际条数提交 |
 | 每个 case | 连续提交 20 次通信 kernel，前 10 次预热，后 10 次用于统计 |
 
-EP4/8 默认每 rank 的 BS × TopK 依次选取 8、256、512、768、1024、1536、2048、3072、4096、8192、12288、16384、32768。EP16/32/64 保留 BS≤64 的 14 个不同乘积。同一乘积使用相同的均衡整数路由，输出保留对应 BS/TopK 别名。每个 EP 一次建链。所有门限都受支持时，EP4/8/16/32/64 各有 1287、1287、770、770、924 个 case。
+EP4/8 默认每 rank 的 BS × TopK 选取 8、256、512、768、1024、1536、2048、3072、4096、8192、12288、16384、32768。多机覆盖 20 个不同乘积，保留同一乘积对应的全部 BS/TopK 别名。一个性能作业内，每个 EP 一次建链。所有门限都受支持时，EP4/8/16/32/64 各有 1287、1287、1100、1100、2200 个 case。
 
 | 模式 | 建链与核分工 |
 | --- | --- |
@@ -22,6 +22,7 @@ EP4/8 默认每 rank 的 BS × TopK 依次选取 8、256、512、768、1024、15
 | `urma-mesh`（EP4/8） | 每个远端 peer 有一个 AIV owner 和一条 fullmesh QP。 |
 | `urma-hybrid`（EP4/8） | 同一 peer 建 fullmesh 与 6 口 CLOS 两条通道，同一 AIV 准备两条 SQ，再敲对应门铃。mesh:CLOS 按 EP4 的 1:2、EP8 的 1:1 分配，尾数向整数写单元取整。所有 peer 共享 6 口 EID，端口的物理调度由硬件完成。 |
 | `urma`（EP16/32/64） | 机内逐 peer 匹配直接 mesh 边。机间按 rootinfo 中声明的 6 口和 2 口 EID 选择两组 CLOS 端点。每个远端八卡节点分配 6/2 个 peer，双端映射一致。EP64 每 rank 对机外 56 个 peer 的分配为 42/14。 |
+| `urma-group32`（仅 EP64） | 复用 `urma` 的 owner、通道、字节量和门铃策略。每个 AIV 先提交本 32-rank 组的写，等待对应完成项，再向另一组提交。 |
 
 设备 kernel 使用 `__mix__(1, 2)`，只有 subblock 1 通信。URMA 在 EP8/16/32 分别使用 7/15/31 个 AIC，在 EP64 使用 32 个 AIC（31 核各处理两个 peer，一核处理一个）。程序在建链前查询可用物理核数。比如只有 28 个 AIC 时，EP32 和 EP64 的指定 URMA 分工无法成立；这时可用 `--mode mte` 单测 MTE，EP64 可再加 `mte-group32`。MTE 默认用全部 AIC。对比相同核预算时可通过 `--aics` 指定，例如 EP8 取 7。
 
@@ -64,28 +65,9 @@ torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 40
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
 ```
 
-### 主节点启动 2、4、8 机
+### 多机测试
 
-在节点 0 进入共享盘上的 POD-MicroBench 根目录。所有节点（含容器内）须以同一绝对路径读写该目录。入口 `run_multinode.sh` 每机启动 8 个 rank，机器数 2、4、8 分别对应 EP16、EP32、EP64。节点 0 在本机执行，其余节点通过免密 SSH 启动。默认按[参考脚本](https://github.com/SimpleBrightMan/DeepGEMM-Ascend/blob/4faba984a7103a5d45ac6f05b7ee1c00ff14fcf2/run_ep64_fp8_combine.sh)的节点顺序取前 N 台。
-
-```bash
-# 在主节点的共享工程目录执行。Python 和 CANN 路径均为必填。
-bash run_multinode.sh 2 --python /home/tpr/envs/deepep --cann /home/tpr/cann
-bash run_multinode.sh 4 --python /home/tpr/envs/deepep/bin/python --cann /home/tpr/cann/cann/set_env.sh
-bash run_multinode.sh 8 --python /home/tpr/envs/deepep --cann /home/tpr/cann --container deepep_test
-```
-
-默认在宿主机运行。指定 `--container NAME` 时，所有节点通过 `docker exec` 使用各自已运行的同名容器，Python、CANN 及可选 `SHMEM_ROOT` 均填写容器内路径。共享扩展只在节点 0 的所选环境中构建一次。各节点的架构、Python ABI、CANN 与 DeepEP 版本需兼容。已有匹配构建时加 `--skip-build`。如果 wheel 需要外部 SHMEM，在主节点预先 `export SHMEM_ROOT=/实际/SDK/目录`。
-
-可用 `--hosts` 给出恰好 N 个 SSH 地址，以节点 0 开头，允许 `user@host`。首地址是主机名或 SSH 别名时，显式提供各节点可达的 `--master-addr IPv4`。例如下面在另一个二机集群上做一次小规模校验：
-
-```bash
-bash run_multinode.sh 2 --hosts root@node0,root@node1 --master-addr 10.0.0.10 \
-  --python /opt/env/bin/python --cann /opt/ascend/set_env.sh --container bench --skip-build \
-  -- --verify-only --total 256 --bytes 4096 --batch 8
-```
-
-分隔符 `--` 后的参数原样传给 `bench.py`。每次运行在共享盘 `results/launch-ep*-*/` 下生成各节点的 `nodeN.log` 及 rank 0 的结果子目录。启动器打印具体路径；若某节点失败，将通知同一运行中的其他节点退出。默认 torchrun 端口 29600、SHMEM 端口 29630，SHMEM 同时需要 29632；可用 `--master-port`、`--shmem-port` 调整。
+在共享盘的主节点执行。2/4/8 机的环境设置、正确性小测、全量命令、EP64 分组对照、验收和 Excel 交付口径集中在[多机测试 README](README_MULTINODE.md)。
 
 可用 `--mode`、`--total`（BS × TopK）、`--bytes`、`--batch` 缩小矩阵，例如 `--mode urma --total 512 1024 --bytes 2048 4096 --batch 16 32`。默认从 `/etc/hccl_rootinfo.json` 和它引用的拓扑文件解析物理设备、peer 直连端口和 EID。支持用 `--rootinfo` 指定实际文件。缺少能唯一匹配的 UBC_CTP 端点时会报错。可从 `run.json` 核对各 rank 的实际建链 EID 和端口。
 
@@ -116,7 +98,7 @@ torch.npu.synchronize()
 | --- | --- |
 | `run.json` | 核数、拓扑来源、端点端口、队列深度、被跳过的门限、随机种子和 case 顺序 |
 | `cases.jsonl` | 各 rank 的 10 个原始时长、每个通信核的调用次数、按路径分配的 payload 字节、按任务表计算的实际每批条数直方图，以及逐轮的最大值和极差 |
-| `summary.csv` | 每个 case 一行，包括所有 rank 的时间均值、逐轮最慢 rank 时间的均值、逐轮 rank 极差的均值、payload 带宽、门铃数与满批数 |
+| `summary.csv` | 每个 case 一行，包括 `mean_card_payload_GBs` 单卡上行带宽、`aggregate_payload_GBs` 聚合带宽、逐轮最慢 rank 时间和极差的均值、门铃数与满批数。 |
 | `COMPLETE` | 本次入选矩阵已结束，列出完成 case 数及因队列容量跳过的模式/门限数 |
 
 令 `t[i,r]` 为第 i 轮 rank r 的设备耗时（µs）。`mean_slowest_us = mean_i(max_r t[i,r])`，`mean_range_us = mean_i(max_r t[i,r] - min_r t[i,r])`。聚合有效带宽为各发送 rank 的有效字节和除以 `1000 × mean_slowest_us`（十进制 GB/s）。分子只计出卡 payload 一次。该分母使用逐轮最慢 rank 的本地耗时，不能解析实际跨卡启动偏移。路径字节和门铃直方图来自已提交的工作描述，物理端口利用率需要设备计数器交叉验证。
@@ -125,7 +107,7 @@ torch.npu.synchronize()
 
 - **均衡模型的边界。** 每 rank 有 T = BS × TopK 个专家分派，一个分派对应一个写单元。每个源和每个目的都有 T 个整数分派，全局自发自收恰有 T 个，全局出卡恰有 T × (EP−1) 个。每 rank 的出卡数与 T × (EP−1)/EP 相差小于 1。真实 dispatch 若对同一 token 落到同一 rank 的多个专家去重，或专家负载有热点，需要用实际的 token→peer 计数重新解释结果。
 - **包长与总字节量耦合。** 固定 BS/TopK 扫包长时，出卡总字节随之增长。要观察同等流量下的粒度成本，可取同一 EP 的 T=512、4 KiB 与 T=1024、2 KiB 配对，两者每个 peer 的总字节一致。默认矩阵已包含这两个点。
-- **门铃门限的有效范围。** EP4/8 在 T=32768 时单 peer 分别有 8192/4096 条 WQE，混合模式拆到两条 SQ。EP64 的默认最大 T=1024，每 peer 只有 16 条，因此 16/32/64 档实际批长均为 16。对比时看 `wqes_per_doorbell` 和 `full_batches`。
+- **门铃门限的有效范围。** EP64 在 T=1024 时每个 peer 有 16 条 WQE，16/32/64 档实际批长相同。在 T=65536 时每个 peer 有 1024 条 WQE，足以比较四档满批。对比时看 `wqes_per_doorbell` 和 `full_batches`。
 - **EP64 的两种 MTE 排序。** 32-rank 组是软件调度组，内部仍包含四台八卡机器。两项共用相同的物理链路、字节数、每核任务和 UB 槽数，差异来自 peer 访问顺序和单核阶段边界。
 - **延迟和带宽的适用范围。** 这组均值适合看稳态趋势。正式轮仅 10 次，不能据此估算 P99。若均值差异和逐轮波动接近，可换 seed 重跑整组，保留原始轮次和最慢 rank 身份。生产 MegaMoE 的通信计算重叠、热点拥塞及端口线速需要独立观测。
 

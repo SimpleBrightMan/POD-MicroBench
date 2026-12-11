@@ -167,6 +167,7 @@ static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t tab
 
 PYBIND11_MODULE(_pod, m)
 {
+    m.attr("supports_urma_group32") = true;
     m.def("aic_count", []() {
         auto* p = platform_ascendc::PlatformAscendCManager::GetInstance();
         if (!p || p->GetCoreNumAiv() < 2 * p->GetCoreNumAic())

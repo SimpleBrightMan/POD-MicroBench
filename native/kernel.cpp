@@ -62,7 +62,7 @@ __aicore__ inline void RunMte(const BenchArgs& a, __gm__ Span* spans, uint32_t s
     pipe.Drain();
 }
 
-__aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
+__aicore__ inline void RunUrmaPhase(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
 {
     // A worker handles one peer on two rails, or up to two single-rail peers.
     DirectUrmaLane lanes[3];
@@ -106,6 +106,19 @@ __aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t 
             if (staged[i]) lanes[i].Commit();
     }
     for (uint32_t i = 0; i < size; ++i) lanes[i].Drain();
+}
+
+__aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
+{
+    // Only this AIV's queues participate. A phase's final (ordered, signalled)
+    // WQE has completed before any WQE in the next phase can be written.
+    for (uint32_t first = 0; first < size;) {
+        uint32_t phase = spans[first].phase;
+        uint32_t end = first + 1;
+        while (end < size && spans[end].phase == phase) ++end;
+        RunUrmaPhase(a, spans + first, end - first);
+        first = end;
+    }
 }
 #endif
 
