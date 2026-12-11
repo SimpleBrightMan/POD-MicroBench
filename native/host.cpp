@@ -158,32 +158,12 @@ static void verify(uintptr_t dst, unsigned rank, size_t stride, size_t bytes, co
     }
 }
 
-class Timer {
-    aclrtEvent begin_{}, end_{};
-public:
-    Timer()
-    {
-        check(aclrtCreateEvent(&begin_), "create begin event");
-        auto rc = aclrtCreateEvent(&end_);
-        if (rc) { aclrtDestroyEvent(begin_); check(rc, "create end event"); }
-    }
-    ~Timer() { aclrtDestroyEvent(end_); aclrtDestroyEvent(begin_); }
-
-    double run(uintptr_t streamPtr, uint64_t base, uint64_t half, uint64_t table, uint64_t program,
-               unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma)
-    {
-        auto stream = reinterpret_cast<aclrtStream>(streamPtr);
-        BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma};
-        aclshmemx_barrier_all_on_stream(stream);
-        check(aclrtRecordEvent(begin_, stream), "record begin");
-        pod_launch(stream, args);
-        check(aclrtRecordEvent(end_, stream), "record end");
-        check(aclrtSynchronizeStream(stream), "synchronize transfer");
-        float ms{};
-        check(aclrtEventElapsedTime(&ms, begin_, end_), "event elapsed");
-        return double(ms) * 1000;
-    }
-};
+static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t table, uint64_t program,
+                    unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma)
+{
+    BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma};
+    pod_launch(reinterpret_cast<aclrtStream>(stream), args);
+}
 
 PYBIND11_MODULE(_pod, m)
 {
@@ -209,5 +189,5 @@ PYBIND11_MODULE(_pod, m)
     });
     py::class_<Endpoint>(m, "Endpoint").def(py::init<>()).def("open", &Endpoint::open)
         .def("advertise", &Endpoint::advertise).def("connect", &Endpoint::connect).def("ready", &Endpoint::ready);
-    py::class_<Timer>(m, "Timer").def(py::init<>()).def("run", &Timer::run);
+    m.def("enqueue", &enqueue);
 }

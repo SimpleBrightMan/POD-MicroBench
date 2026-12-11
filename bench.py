@@ -5,7 +5,10 @@ import json
 import os
 import random
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from plan import BATCHES, CQ_INTERVAL, EPS, RAILS, SIZES, count, loads, modes, paths, round_stats, schedule
 from topology import read_device, resolve
@@ -120,7 +123,42 @@ def payload_stride(total, size, ep):
     return ((total + ep - 1) // ep) * size
 
 
+def submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, enqueue):
+    dist.all_reduce(token, group=hccl_group)
+    torch.npu.synchronize()
+    for _ in range(20):
+        torch.exp(exp_input, out=exp_output)
+    for launch in launches:
+        for _ in range(20):
+            enqueue(*launch)
+
+
+def read_samples(directory, case_count):
+    records = []
+    for path in Path(directory).rglob("kernel_details*.csv"):
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                name = " ".join(row.get(k, "") for k in ("Name", "Type", "Kernel Name"))
+                if "pod_transfer" in name:
+                    start = Decimal(row["Start Time(us)"].strip())
+                    duration = float(row["Duration(us)"])
+                    if not start.is_finite() or not isfinite(duration) or duration <= 0:
+                        raise ValueError(f"invalid pod_transfer timing in {path}")
+                    records.append((start, duration, row.get("Stream ID"), row.get("Device_id")))
+    if len(records) != case_count * 20:
+        raise RuntimeError(f"expected {case_count * 20} pod_transfer records, found {len(records)} in {directory}")
+    if len({r[2:] for r in records}) != 1 or len({r[0] for r in records}) != len(records):
+        raise ValueError("ambiguous stream/device or duplicate pod_transfer timestamps")
+    records.sort()
+    return [[r[1] for r in records[i + 10:i + 20]] for i in range(0, len(records), 20)]
+
+
 def run(args):
+    # Native launches enter ACL directly. Dispatch torch.exp on this same host
+    # thread, so a framework task-queue worker cannot enqueue it after the kernel.
+    os.environ["TASK_QUEUE_ENABLE"] = "0"
+    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
+        raise ValueError("unset ASCEND_LAUNCH_BLOCKING for asynchronous submission")
     import torch
     import torch_npu
     import torch.distributed as dist
@@ -156,19 +194,21 @@ def run(args):
                             torch=str(torch.__version__), torch_npu=str(torch_npu.__version__), **detected))
     validate_hosts(inventory)
     endpoint = shmem_endpoint()
-    config = (grid, cores, args.batch, endpoint, args.timeout)
+    config = (grid, cores, args.batch, endpoint, args.timeout, args.verify_only)
     if any(v != config for v in gather(config)):
         raise ValueError("rank arguments or AIC counts disagree")
 
     # Both the MTE mappings and the URMA registrations cover this single persistent window.
-    max_span = max(ep * payload_stride(t, s, ep) for _, t, s, _ in grid)
+    # Each sender owns a fixed stripe on every receiver even when ranks drift
+    # into different cases (different message sizes and counts) during the sweep.
+    stride = max(payload_stride(t, s, ep) for _, t, s, _ in grid)
+    max_span = ep * stride
     alignment = 2 << 20
     capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
     half = capacity // 2
     session = core.create_megamoe_runtime(rank, ep, capacity, endpoint, args.timeout, backend="mte")
     base = core.megamoe_workspace_address(session)
     stream = torch.npu.current_stream().npu_stream
-    timer = _pod.Timer()
 
     def tensor(values, dtype):
         return torch.tensor(values, dtype=dtype, device="npu")
@@ -197,12 +237,52 @@ def run(args):
     all_links = gather(links)
     _pod.fill(base, max_span, rank)
     cache = {}
+    launches = []
+    for mode, total, size, batch in grid:
+        key = mode, total
+        urma = mode.startswith("urma")
+        if key not in cache:
+            work = schedule(ep, total, rank, cores, mode)
+            counts, by_path = accounting(work, urma)
+            cache[key] = (tensor(encode(work), torch.int32), counts, by_path, work)
+        program, counts, _, _ = cache[key]
+        launches.append((stream, base, half, tables[urma].data_ptr(), program.data_ptr(), len(counts),
+                         rank, stride, size, batch, urma))
+    if not grid:
+        endpoints.clear()
+        session.close()
+        dist.destroy_process_group()
+        raise RuntimeError(f"no requested setting fits the queue depths: {skipped}")
+
+    if args.verify_only:
+        for (_, total, size, _), launch in zip(grid, launches):
+            _pod.poison(base + half, max_span)
+            torch.npu.synchronize()
+            dist.barrier()
+            _pod.enqueue(*launch)
+            torch.npu.synchronize()
+            dist.barrier()
+            incoming = [count(ep, total, p, rank) if p != rank else 0 for p in range(ep)]
+            _pod.verify(base + half, rank, stride, size, incoming)
+        dist.barrier()
+        endpoints.clear()
+        session.close()
+        dist.destroy_process_group()
+        if rank == 0:
+            print(f"Verified all {len(grid)} selected cases; skipped settings: {skipped}", flush=True)
+        return
+
+    hccl_group = dist.new_group(backend="hccl")
+    token = torch.ones(1, dtype=torch.float32, device="npu")
+    exp_input = torch.zeros((20000, 30000), dtype=torch.float32, device="npu")
+    exp_output = torch.empty_like(exp_input)
     if rank == 0:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         directory = Path(args.output) / f"ep{ep}-{stamp}"
         directory.mkdir(parents=True)
         metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
-                        verified_bytes="all active receive slots and padding", selected=selected,
+                        timing="profiler pod_transfer duration (us)", exp_shape=[20000, 30000], exp_dtype="float32",
+                        exp_repeats=20, stride=stride, selected=selected,
                         order=grid, skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
@@ -213,29 +293,22 @@ def run(args):
         if skipped:
             print("Skipped queue settings", skipped, flush=True)
 
-    for mode, total, size, batch in grid:
-        key = mode, total
-        urma = mode.startswith("urma")
-        if key not in cache:
-            work = schedule(ep, total, rank, cores, mode)
-            counts, by_path = accounting(work, urma)
-            cache[key] = (tensor(encode(work), torch.int32), len(work), counts, by_path, work)
-        program, blocks, counts, by_path, work = cache[key]
-        stride = payload_stride(total, size, ep)
-        _pod.poison(base + half, ep * stride)
-        torch.npu.synchronize()
-        launch_args = (stream, base, half, tables[urma].data_ptr(), program.data_ptr(), blocks, rank,
-                       stride, size, batch, urma)
-        timer.run(*launch_args)
-        session.barrier()
-        incoming = [count(ep, total, p, rank) if p != rank else 0 for p in range(ep)]
-        _pod.verify(base + half, rank, stride, size, incoming)
-        times = []
-        for step in range(20):
-            elapsed = timer.run(*launch_args)
-            if step >= 10:
-                times.append(elapsed)
-        # One host collection after all samples, outside their event intervals.
+    profiler = torch_npu.profiler
+    with TemporaryDirectory(prefix=f"pod-profile-r{rank}-") as trace:
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+            on_trace_ready=profiler.tensorboard_trace_handler(trace),
+            experimental_config=profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level0, export_type=profiler.ExportType.Text),
+        ):
+            submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, _pod.enqueue)
+            # The final case has been enqueued. Flush once before profile export.
+            torch.npu.synchronize()
+        local_times = read_samples(trace, len(grid))
+
+    for (mode, total, size, batch), times in zip(grid, local_times):
+        _, counts, by_path, work = cache[mode, total]
+        # All device work and trace parsing have completed before host aggregation.
         local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
                             wqes_per_doorbell=doorbells(work, batch))
         results = gather(local_result)
@@ -258,19 +331,18 @@ def run(args):
     dist.barrier()
     endpoints.clear()
     session.close()
+    dist.destroy_process_group(hccl_group)
     dist.destroy_process_group()
     if rank == 0:
         raw.close()
         summary.close()
-        if grid:
-            (directory / "COMPLETE").write_text(f"{len(grid)} cases, {len(skipped)} skipped mode/batch settings\n")
-    if not grid:
-        raise RuntimeError(f"no requested setting fits the queue depths: {skipped}")
+        (directory / "COMPLETE").write_text(f"{len(grid)} cases, {len(skipped)} skipped mode/batch settings\n")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--plan", action="store_true", help="CPU-only case list and rank-level accounting")
+    p.add_argument("--verify-only", action="store_true", help="verify each payload in a separate correctness run")
     p.add_argument("--ep", type=int, choices=EPS)
     p.add_argument("--rank", type=int, default=0, help="rank to inspect with --plan")
     p.add_argument("--aics", type=int, help="MTE core budget; URMA uses only its peer owners")

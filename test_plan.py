@@ -1,12 +1,35 @@
 import unittest
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
-from bench import accounting, cases, doorbells, encode, qualify, validate_hosts
+from bench import accounting, cases, doorbells, encode, qualify, read_samples, submit_sweep, validate_hosts
 from plan import BATCHES, BS, EPS, RAILS, SIZES, TOPK, count, loads, modes, paths, round_stats, schedule
 from topology import resolve
 
 
 class TrafficTests(unittest.TestCase):
+    def test_submission_order(self):
+        calls = []
+        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync")),
+                                exp=lambda x, out: calls.append(("exp", x, out)))
+        dist = SimpleNamespace(all_reduce=lambda x, group: calls.append(("reduce", x, group)))
+        submit_sweep(torch, dist, "hccl", "token", "src", "dst", [(1,), (2,)], calls.append)
+        self.assertEqual(calls, [("reduce", "token", "hccl"), "sync"] +
+                         [("exp", "src", "dst")] * 20 + [1] * 20 + [2] * 20)
+
+    def test_profile_round_mapping(self):
+        with tempfile.TemporaryDirectory() as trace:
+            path = Path(trace) / "kernel_details.csv"
+            header = "Name,Start Time(us),Duration(us),Stream ID,Device_id\n"
+            rows = [f"pod_transfer,{100+i}.001,{i+1},2,0\n" for i in range(40)]
+            path.write_text(header + "Exp,12,200,2,0\n" + "".join(reversed(rows)))
+            self.assertEqual(read_samples(trace, 2), [list(range(11, 21)), list(range(31, 41))])
+            for bad in (rows[:-1], rows[:-1] + rows[:1], rows[:-1] + [rows[-1].replace(",2,0", ",3,0")]):
+                path.write_text(header + "".join(bad))
+                with self.assertRaises((ValueError, RuntimeError)):
+                    read_samples(trace, 2)
+
     def test_grid(self):
         aliases = [pair for group in loads().values() for pair in group]
         self.assertCountEqual(aliases, [(b, k) for b in BS for k in TOPK])

@@ -11,7 +11,7 @@ Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从�
 | 每次写的 KiB（1024 B） | 1、1.5、2、3、3.5、4、5、6、8、10、12 |
 | EP | 8、16、32、64，每台 8 个连续 rank |
 | URMA 每次 doorbell 的 WQE 上限 | 8、16、32、64，末批按实际条数提交 |
-| 每个 case | 一次独立的数据校验，随后 warmup 10 轮，正式测 10 轮 |
+| 每个 case | 连续提交 20 次通信 kernel，前 10 次预热，后 10 次用于统计 |
 
 20 个 BS/TopK 组合合并为 14 个不同的乘积。同一乘积使用完全相同的均衡整数路由，输出保留全部 BS/TopK 别名。一次 torchrun 运行一个 EP，创建一个 SHMEM 窗口，一次性建立所选模式需要的所有 peer/EID 通道，之后只换设备侧任务表。所有门限都受支持时，EP8/16/32/64 分别有 1386、770、770、924 个 case。设置相同 seed 时所有 rank 按相同乱序运行。
 
@@ -24,6 +24,8 @@ Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从�
 | `urma`（EP16/32/64） | 机内逐 peer 匹配直接 mesh 边。机间按 rootinfo 中声明的 6 口和 2 口 EID 选择两组 CLOS 端点。每个远端八卡节点分配 6/2 个 peer，双端映射一致。EP64 每 rank 对机外 56 个 peer 的分配为 42/14。 |
 
 设备 kernel 使用 `__mix__(1, 2)`，只有 subblock 1 通信。URMA 在 EP8/16/32 分别使用 7/15/31 个 AIC，在 EP64 使用 32 个 AIC（31 核各处理两个 peer，一核处理一个）。程序在建链前查询可用物理核数。比如只有 28 个 AIC 时，EP32 和 EP64 的指定 URMA 分工无法成立；这时可用 `--mode mte` 单测 MTE，EP64 可再加 `mte-group32`。MTE 默认用全部 AIC。对比相同核预算时可通过 `--aics` 指定，例如 EP8 取 7。
+
+本工程固定使用的两个 MTE 槽，对应 W4A8 优化路径中 AIV1 常驻的 Combine 行环。该路径为 Dispatch 预留本地事件 0～5，为 Combine 预留 6～7。W4A8 非常驻 Token Combine 按实际单卡 BS 选择行环，BS≤256 用六槽，更大 BS 用两槽。[常驻事件分区](https://github.com/lueelu/DeepEP/blob/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe/csrc/kernels/mega_moe/quantized/common/aiv1_async_events.hpp#L6-L12) · [非常驻行环选择](https://github.com/lueelu/DeepEP/blob/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_gmm2_combine.hpp#L1222-L1226)
 
 ## 构建与运行
 
@@ -50,10 +52,11 @@ python build.py
 
 若 wheel 使用 dynamic SHMEM metadata，构建时设置 `SHMEM_ROOT` 指向同版本 SDK（含 `lib/libshmem_device.a`）；运行时使用 DeepEP wheel 自带的 SHMEM。原生扩展在创建对称窗口前加载。
 
-先在一台八卡机器上执行带真实数据校验的 EP8 小测。下面示例的每条边有 128 个写单元，足以观察三路分流及尾批。
+在一台八卡机器上分别运行正确性检查和性能小测。下面示例的每条边有 128 个写单元，足以观察三路分流及尾批。更新原生扩展后需重新运行 `python build.py`。
 
 ```bash
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29630
+torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096 --verify-only
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
 ```
 
@@ -69,9 +72,22 @@ torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ## 统计与校验
 
-每个 case 先用带源 rank 和字偏移的模式初始化的数据执行一次通信，目的区域事先填入哨兵值。全部 rank 完成后，在计时外逐字校验每个源的有效行、自发自收槽和未使用的行。MTE 写完排空流水，URMA 在最终返回前 drain 每条 SQ 对应的 CQ。URMA 固定每 8 条 WQE 及末尾不足 8 条时生成一次带序 CQE，各门限沿用相同策略。设备探测每条队列的 SQ/CQ 深度，若某门限连满批所需的空间都不足，则整项跳过并在元数据说明原因。
+默认性能测试先准备所有任务表、地址表、初始 payload 和 Exp 张量。每个接收 rank 为每个源 rank 保留固定大小的写入区，即使各 rank 进入不同 case，发送方之间的写入区也保持独立。每个 rank 用 HCCL 做一次单元素 FP32 all-reduce，使用同一计算流提交 Exp 和整套通信 kernel。Exp 的输入输出各为 20000 × 30000 个 FP32 元素，共 4.8 GB。框架的 host 下发队列在导入 torch 前通过 `TASK_QUEUE_ENABLE=0` 关闭，以保持 torch 算子与直接 ACL 发射的顺序。
 
-正式轮中，各 rank 在同一 stream 上先进入 SHMEM barrier，再用两个 ACL event 包围一个通信 kernel。时长包括 kernel 启动、AIV 提交、流水或完成队列排空。统计使用每个 rank 自己的 event 差值。跨 rank 收集、校验、建链和下一轮 barrier 在计时区间外。设备 event 精度、空载启动开销、rank 从 barrier 释放的时间差都会影响小包结果。
+```python
+dist.all_reduce(token, group=hccl_group)
+torch.npu.synchronize()
+for _ in range(20):
+    torch.exp(exp_input, out=exp_output)
+for case in prepared_cases:
+    for _ in range(20):
+        _pod.enqueue(*case)  # 一次 pod_transfer 发射
+torch.npu.synchronize()
+```
+
+轮间及 case 间没有显式 H2D/D2H、barrier、计时 event 或 stream/device 同步。最后一轮结束后，从各 rank 独立的 torch_npu profiler 临时导出目录读取 `kernel_details*.csv` 中 `pod_transfer` 的设备耗时，按本地启动顺序每 20 条取后 10 条，再用 Gloo 收集。同一轮按提交序号匹配，随着整批运行各 rank 的实际开始时间可发生偏移。每个 case 的满批、尾批都在 kernel 内完成；MTE 在返回前排空本核流水，URMA 在返回前 drain 已提交的完成项。
+
+`--verify-only` 在独立运行中给接收区填入哨兵值，每个 case 发送一次，待所有 rank 完成后 D2H 逐字检查有效行、自收槽和填充区。URMA 每 8 条 WQE 及末尾不足 8 条时请求一次有序 CQE，各门限沿用相同策略。建链阶段探测各条 SQ/CQ 的深度，容量不足的门限记录为跳过。
 
 默认输出到 rank 0 的 `results/ep*-*/`。
 
