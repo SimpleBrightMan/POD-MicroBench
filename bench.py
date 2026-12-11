@@ -4,13 +4,14 @@ import csv
 import json
 import os
 import random
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from plan import BATCHES, CQ_INTERVAL, EPS, RAILS, SIZES, count, loads, modes, paths, round_stats, schedule
+from plan import BATCHES, CQ_INTERVAL, EPS, POD_TOTALS, RAILS, SIZES, count, loads, modes, paths, round_stats, schedule
 from topology import read_device, resolve
 
 
@@ -18,9 +19,10 @@ def cases(args, ep):
     selected = args.mode or modes(ep)
     if any(m not in modes(ep) for m in selected):
         raise ValueError(f"EP{ep} supports {modes(ep)}")
-    totals = args.total or loads()
-    if set(totals) - loads().keys():
-        raise ValueError(f"supported BS × TopK products: {list(loads())}")
+    aliases = loads(ep)
+    totals = args.total or (POD_TOTALS if ep in (4, 8) else aliases)
+    if set(totals) - aliases.keys():
+        raise ValueError(f"supported BS × TopK products: {list(aliases)}")
     grid = [(mode, total, size, batch)
             for mode in dict.fromkeys(selected) for total in sorted(set(totals))
             for size in sorted(set(args.sizes or SIZES))
@@ -82,11 +84,12 @@ def qualify(grid, capabilities):
 
 
 def validate_hosts(inventory):
+    width = min(len(inventory), 8)
     for first in range(0, len(inventory), 8):
         group = inventory[first:first+8]
-        if len({r["boot"] for r in group}) != 1 or len({r["physical"] for r in group}) != 8:
-            raise ValueError(f"ranks {first}..{first+7} must be eight distinct NPUs on one host")
-    if len({r["boot"] for r in inventory}) != len(inventory) // 8:
+        if len({r["boot"] for r in group}) != 1 or len({r["physical"] for r in group}) != width:
+            raise ValueError(f"ranks {first}..{first+width-1} must be distinct NPUs on one host")
+    if len({r["boot"] for r in inventory}) != len(inventory) // width:
         raise ValueError("each contiguous group of eight ranks requires its own host")
 
 
@@ -194,7 +197,7 @@ def run(args):
                             torch=str(torch.__version__), torch_npu=str(torch_npu.__version__), **detected))
     validate_hosts(inventory)
     endpoint = shmem_endpoint()
-    config = (grid, cores, args.batch, endpoint, args.timeout, args.verify_only)
+    config = (grid, cores, args.batch, endpoint, args.timeout, args.verify_only, bool(args.pipe_profile))
     if any(v != config for v in gather(config)):
         raise ValueError("rank arguments or AIC counts disagree")
 
@@ -206,7 +209,7 @@ def run(args):
     alignment = 2 << 20
     capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
     half = capacity // 2
-    session = core.create_megamoe_runtime(rank, ep, capacity, endpoint, args.timeout, backend="mte")
+    session = core.create_megamoe_runtime(rank, ep, capacity, endpoint, args.timeout)
     base = core.megamoe_workspace_address(session)
     stream = torch.npu.current_stream().npu_stream
 
@@ -282,7 +285,8 @@ def run(args):
         directory.mkdir(parents=True)
         metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
                         timing="profiler pod_transfer duration (us)", exp_shape=[20000, 30000], exp_dtype="float32",
-                        exp_repeats=20, stride=stride, selected=selected,
+                        exp_repeats=20, stride=stride, selected=selected, mte_ub_slots=4,
+                        pipe_profile=bool(args.pipe_profile),
                         order=grid, skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
@@ -294,12 +298,20 @@ def run(args):
             print("Skipped queue settings", skipped, flush=True)
 
     profiler = torch_npu.profiler
-    with TemporaryDirectory(prefix=f"pod-profile-r{rank}-") as trace:
+    if args.pipe_profile:
+        trace_path = Path(args.pipe_profile) / f"ep{ep}-rank{rank}-{os.getpid()}"
+        trace_path.mkdir(parents=True)
+        trace_dir = nullcontext(str(trace_path))
+    else:
+        trace_dir = TemporaryDirectory(prefix=f"pod-profile-r{rank}-")
+    with trace_dir as trace:
         with profiler.profile(
             activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
             on_trace_ready=profiler.tensorboard_trace_handler(trace),
             experimental_config=profiler._ExperimentalConfig(
-                profiler_level=profiler.ProfilerLevel.Level0, export_type=profiler.ExportType.Text),
+                profiler_level=profiler.ProfilerLevel.Level1 if args.pipe_profile else profiler.ProfilerLevel.Level0,
+                **({"aic_metrics": profiler.AiCMetrics.PipeUtilization} if args.pipe_profile else {}),
+                export_type=profiler.ExportType.Text),
         ):
             submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, _pod.enqueue)
             # The final case has been enqueued. Flush once before profile export.
@@ -317,7 +329,7 @@ def run(args):
             sent = [sum(r["path_bytes"].values()) for r in results]
             stats = round_stats(samples, sent)
             case = dict(mode=mode, ep=ep, total=total, bytes_per_call=size, doorbell_batch=batch,
-                        aliases=loads().get(total, []), ranks=results, **stats)
+                        aliases=loads(ep)[total], ranks=results, **stats)
             raw.write(json.dumps(case) + "\n")
             row = dict(mode=mode, ep=ep, assignments=total, bytes_per_call=size, doorbell_batch=batch,
                        doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
@@ -343,6 +355,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--plan", action="store_true", help="CPU-only case list and rank-level accounting")
     p.add_argument("--verify-only", action="store_true", help="verify each payload in a separate correctness run")
+    p.add_argument("--pipe-profile", metavar="DIR", help="collect pipe utilization and retain the per-rank traces")
     p.add_argument("--ep", type=int, choices=EPS)
     p.add_argument("--rank", type=int, default=0, help="rank to inspect with --plan")
     p.add_argument("--aics", type=int, help="MTE core budget; URMA uses only its peer owners")
@@ -362,7 +375,7 @@ def main():
         for mode, total, size, batch in cases(args, ep):
             work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode)
             calls, by_path = accounting(work, mode.startswith("urma"))
-            print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads().get(total, []),
+            print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads(ep)[total],
                                   bytes_per_call=size, core_calls=calls, doorbell_batch=batch,
                                   wqes_per_doorbell=doorbells(work, batch), path_bytes={p:n*size for p,n in by_path.items()})))
     else:

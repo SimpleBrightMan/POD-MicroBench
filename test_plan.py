@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from bench import accounting, cases, doorbells, encode, qualify, read_samples, submit_sweep, validate_hosts
-from plan import BATCHES, BS, EPS, RAILS, SIZES, TOPK, count, loads, modes, paths, round_stats, schedule
+from plan import BATCHES, BS, EPS, POD_TOTALS, RAILS, SIZES, TOPK, count, loads, modes, paths, round_stats, schedule
 from topology import resolve
 
 
@@ -31,19 +31,21 @@ class TrafficTests(unittest.TestCase):
                     read_samples(trace, 2)
 
     def test_grid(self):
-        aliases = [pair for group in loads().values() for pair in group]
+        aliases = [pair for group in loads(16).values() for pair in group]
         self.assertCountEqual(aliases, [(b, k) for b in BS for k in TOPK])
         self.assertLessEqual(max(b for b, _ in aliases), 64)
         args = SimpleNamespace(mode=None, total=None, sizes=None, batch=BATCHES, seed=17)
         grids = [cases(args, ep) for ep in EPS]
-        self.assertEqual(list(map(len, grids)), [1386, 770, 770, 924])
+        self.assertEqual(list(map(len, grids)), [1287, 1287, 770, 770, 924])
+        for grid in grids[:2]:
+            self.assertEqual({total for _, total, _, _ in grid}, set(POD_TOTALS))
         for grid in grids:
             self.assertEqual(len(set(grid)), len(grid))
             self.assertEqual({size for _, _, size, _ in grid}, set(SIZES))
 
     def test_integer_traffic(self):
         for ep in EPS:
-            for total in loads():
+            for total in loads(ep):
                 rows = [[count(ep, total, src, dst) for dst in range(ep)] for src in range(ep)]
                 self.assertTrue(all(sum(row) == total for row in rows))
                 self.assertTrue(all(sum(col) == total for col in zip(*rows)))
@@ -56,13 +58,13 @@ class TrafficTests(unittest.TestCase):
             for mode in modes(ep):
                 urma = mode.startswith("urma")
                 for rank in range(ep):
-                    for total in loads():
+                    for total in loads(ep):
                         work = schedule(ep, total, rank, 32, mode)
                         edges = [[] for _ in range(ep)]
                         owners = [set() for _ in range(ep)]
                         for core, spans in enumerate(work):
                             if urma:
-                                self.assertLessEqual(len(spans), 3 if ep == 8 else 2 if ep == 64 else 1)
+                                self.assertLessEqual(len(spans), 2 if ep in (4, 8, 64) else 1)
                                 self.assertLessEqual(len({s.peer for s in spans}), 2 if ep == 64 else 1)
                             self.assertEqual([s.phase for s in spans], sorted(s.phase for s in spans))
                             for s in spans:
@@ -97,7 +99,9 @@ class TrafficTests(unittest.TestCase):
                         self.assertEqual(remote.count("clos6"), 3 * remote.count("clos2"))
         work = schedule(8, 1024, 3, 32, "urma-hybrid")
         for spans in work:
-            self.assertEqual({RAILS[s.rail]: s.count for s in spans}, dict(mesh=64, clos6=48, clos2=16))
+            self.assertEqual({RAILS[s.rail]: s.count for s in spans}, dict(mesh=64, clos6=64))
+        for spans in schedule(4, 768, 2, 32, "urma-hybrid"):
+            self.assertEqual({RAILS[s.rail]: s.count for s in spans}, dict(mesh=64, clos6=128))
         work = schedule(64, 1024, 3, 32, "urma")
         self.assertEqual(doorbells(work, 8), {8: 126})
         for batch in (16, 32, 64):
@@ -134,6 +138,7 @@ class TrafficTests(unittest.TestCase):
             resolve(device, edges, "mesh", 8)
         inv = [dict(boot=i//8, physical=i%8) for i in range(64)]
         validate_hosts(inv)
+        validate_hosts(inv[:4])
         inv[8] = inv[0]
         with self.assertRaises(ValueError):
             validate_hosts(inv)

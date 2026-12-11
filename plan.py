@@ -2,17 +2,19 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-EPS = (8, 16, 32, 64)
+EPS = (4, 8, 16, 32, 64)
 SIZES = (1024, 1536, 2048, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 12288)
 BS = (1, 8, 16, 32, 64)
+LARGE_BS = (96, 128, 256, 512, 1024, 2048)
+POD_TOTALS = (8, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 12288, 16384, 32768)
 TOPK = (6, 8, 12, 16)
 BATCHES = (8, 16, 32, 64)
 CQ_INTERVAL = 8
 
 
-def loads():
+def loads(ep):
     products = defaultdict(list)
-    for bs in BS:
+    for bs in (BS + LARGE_BS if ep in (4, 8) else BS):
         for k in TOPK:
             products[bs * k].append((bs, k))
     return dict(sorted(products.items()))
@@ -21,7 +23,7 @@ def loads():
 def count(ep, total, src, dst):
     # Multiply src by x in GF(2^n). Both x and x+1 permute the field:
     # extra cells balance every row/column and exactly rem diagonal cells.
-    polynomial = {8: 0b1011, 16: 0b10011, 32: 0b100101, 64: 0b1000011}[ep]
+    polynomial = {4: 0b111, 8: 0b1011, 16: 0b10011, 32: 0b100101, 64: 0b1000011}[ep]
     pivot = src << 1
     if pivot & ep:
         pivot ^= polynomial
@@ -30,7 +32,7 @@ def count(ep, total, src, dst):
 
 
 def modes(ep):
-    if ep == 8:
+    if ep in (4, 8):
         return ("mte", "urma-mesh", "urma-hybrid")
     return ("mte", "mte-group32", "urma") if ep == 64 else ("mte", "urma")
 
@@ -45,25 +47,16 @@ def paths(mode, src, dst):
     if mode == "urma-mesh" or (delta < 8 and mode != "urma-hybrid"):
         return ("mesh",)
     if mode == "urma-hybrid":
-        return RAILS
+        return ("mesh", "clos6")
     return ("clos2" if delta % 4 == 0 else "clos6",)
 
 
-def split_hybrid(n, src, dst):
-    # Eight units make four mesh writes, three wide-Clos and one narrow-Clos.
-    # Rotate short tails to avoid always assigning one-row edges to mesh.
-    cycle = (0, 1, 0, 2, 1, 0, 1, 0)
-    offset = (3 * src + dst) % len(cycle)
-    sizes = [4 * (n // 8), 3 * (n // 8), n // 8]
-    for i in range(n % 8):
-        sizes[cycle[(offset + i) % 8]] += 1
-    if n >= 3:
-        for rail in range(3):
-            if sizes[rail] == 0:
-                largest = max(range(3), key=sizes.__getitem__)
-                sizes[largest] -= 1
-                sizes[rail] += 1
-    return sizes
+def split_hybrid(n, ep, src, dst):
+    # One mesh share per peer. A single six-port Clos EID serves all peers.
+    denominator = 3 if ep == 4 else 2
+    mesh, tail = divmod(n, denominator)
+    mesh += (src + dst) % denominator < tail
+    return [mesh, n - mesh]
 
 
 @dataclass(frozen=True)
@@ -90,7 +83,7 @@ def schedule(ep, total, rank, cores, mode):
         n = count(ep, total, rank, peer)
         if urma:
             rails = paths(mode, rank, peer)
-            sizes = split_hybrid(n, rank, peer) if len(rails) == 3 else [n]
+            sizes = split_hybrid(n, ep, rank, peer) if mode == "urma-hybrid" else [n]
             first = 0
             for rail, size in zip(rails, sizes):
                 if size:

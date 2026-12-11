@@ -6,7 +6,8 @@
 using namespace AscendC;
 
 struct MtePipe {
-    bool busy[2] = {false, false};
+    static constexpr unsigned slots = 4;
+    bool busy[slots] = {};
     unsigned next = 0;
 
     __aicore__ inline void Wait(unsigned slot)
@@ -19,7 +20,7 @@ struct MtePipe {
 
     __aicore__ inline void Copy(uint64_t src, uint64_t dst, uint32_t bytes)
     {
-        const unsigned slot = next++ & 1;
+        const unsigned slot = next++ % slots;
         Wait(slot);
         LocalTensor<uint8_t> ub(TPosition::VECIN, slot * 12288, bytes);
         GlobalTensor<uint8_t> from, to;
@@ -37,8 +38,7 @@ struct MtePipe {
 
     __aicore__ inline void Drain()
     {
-        Wait(0);
-        Wait(1);
+        for (unsigned slot = 0; slot < slots; ++slot) Wait(slot);
         PipeBarrier<PIPE_ALL>();
     }
 };
@@ -64,7 +64,7 @@ __aicore__ inline void RunMte(const BenchArgs& a, __gm__ Span* spans, uint32_t s
 
 __aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
 {
-    // At most three rails for one EP8 peer or two single-rail peers for EP64.
+    // A worker handles one peer on two rails, or up to two single-rail peers.
     DirectUrmaLane lanes[3];
     uint32_t counts[3];
     uint64_t src[3], dst[3];

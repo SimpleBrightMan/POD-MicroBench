@@ -27,8 +27,11 @@ def main():
     package = Path(deep_ep.__file__).resolve().parent
     sdk = package / "_kernel_src/shmem"
     lib = package / ".libs"
+    if not (lib / "libshmem.so").is_file() and os.environ.get("SHMEM_ROOT"):
+        sdk = Path(os.environ["SHMEM_ROOT"]).resolve()
+        lib = sdk / "lib"
     if not (sdk / "include/shmem.h").is_file() or not (lib / "libshmem.so").is_file():
-        raise RuntimeError("install the pinned DeepEP wheel with DEEPEP_BUILD_MEGAMOE=ON")
+        raise RuntimeError("install the MegaMoE wheel and set SHMEM_ROOT for an external SHMEM SDK")
     compiler = home / "tools/bisheng_compiler/bin/bisheng"
     tik = home / "compiler/tikcpp/tikcfw"
     paths = [sdk / p for p in ("include", "src", "src/device", "src/device_simt")]
