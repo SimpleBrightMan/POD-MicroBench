@@ -1,0 +1,301 @@
+"""Run once per EP with torchrun, or inspect an offline schedule with --plan."""
+import argparse
+import csv
+import json
+import os
+import random
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from plan import BATCHES, CQ_INTERVAL, EPS, RAILS, SIZES, count, loads, modes, paths, round_stats, schedule
+from topology import read_device, resolve
+
+
+def cases(args, ep):
+    selected = args.mode or modes(ep)
+    if any(m not in modes(ep) for m in selected):
+        raise ValueError(f"EP{ep} supports {modes(ep)}")
+    totals = args.total or loads()
+    if set(totals) - loads().keys():
+        raise ValueError(f"supported BS × TopK products: {list(loads())}")
+    grid = [(mode, total, size, batch)
+            for mode in dict.fromkeys(selected) for total in sorted(set(totals))
+            for size in sorted(set(args.sizes or SIZES))
+            for batch in (sorted(set(args.batch)) if mode.startswith("urma") else [0])]
+    random.Random(args.seed).shuffle(grid)
+    return grid
+
+
+def encode(work):
+    offsets = [0]
+    records = []
+    for spans in work:
+        offsets.append(offsets[-1] + len(spans))
+        for s in spans:
+            records.extend((s.peer, s.first, s.count, s.phase, s.rail))
+    return offsets + records
+
+
+def accounting(work, urma):
+    by_path = {p: 0 for p in (RAILS if urma else ("auto",))}
+    per_core = []
+    for spans in work:
+        per_core.append(sum(s.count for s in spans))
+        for s in spans:
+            by_path[RAILS[s.rail] if urma else "auto"] += s.count
+    return per_core, by_path
+
+
+def gather(value):
+    import torch.distributed as dist
+    result = [None] * dist.get_world_size()
+    dist.all_gather_object(result, value)
+    return result
+
+
+def doorbells(work, batch):
+    hist = {}
+    if batch:
+        for spans in work:
+            for s in spans:
+                full, tail = divmod(s.count, batch)
+                if full:
+                    hist[batch] = hist.get(batch, 0) + full
+                if tail:
+                    hist[tail] = hist.get(tail, 0) + 1
+    return hist
+
+
+def qualify(grid, capabilities):
+    accepted, skipped = [], {}
+    for mode, total, size, batch in grid:
+        if batch:
+            sq, cq = capabilities[mode]
+            if sq < batch + 5 or cq <= (batch + CQ_INTERVAL - 1) // CQ_INTERVAL:
+                skipped[f"{mode}/{batch}"] = dict(min_sq=sq, min_cq=cq, reason="insufficient queue depth")
+                continue
+        accepted.append((mode, total, size, batch))
+    return accepted, skipped
+
+
+def validate_hosts(inventory):
+    for first in range(0, len(inventory), 8):
+        group = inventory[first:first+8]
+        if len({r["boot"] for r in group}) != 1 or len({r["physical"] for r in group}) != 8:
+            raise ValueError(f"ranks {first}..{first+7} must be eight distinct NPUs on one host")
+    if len({r["boot"] for r in inventory}) != len(inventory) // 8:
+        raise ValueError("each contiguous group of eight ranks requires its own host")
+
+
+def connect(native, rank, ep, selected, inventory, device, edges, base, capacity, timeout):
+    # Build the union of all requested peer/rail channels once, in XOR matching rounds.
+    per_peer = {}
+    endpoints = {}
+    advertised = {}
+    for delta in range(1, ep):
+        peer = rank ^ delta
+        rails = {p for m in selected for p in paths(m, rank, peer)} - {"auto"}
+        per_peer[peer] = {}
+        for rail in sorted(rails):
+            link = resolve(device, edges, rail, inventory[peer]["local_id"])
+            eid = link["eid"]
+            if eid not in endpoints:
+                endpoint = native.Endpoint()
+                endpoint.open(bytes.fromhex(eid), base, capacity)
+                endpoints[eid] = endpoint
+            per_peer[peer][rail] = link
+            advertised[peer, rail] = endpoints[eid].advertise()
+    remote = gather(advertised)
+    channels = [0] * (3 * ep)
+    for peer, links in per_peer.items():
+        for rail, link in links.items():
+            endpoint = endpoints[link["eid"]]
+            channels[3 * peer + RAILS.index(rail)] = endpoint.connect(rank, peer, rail, remote[peer][rank, rail])
+    for endpoint in endpoints.values():
+        endpoint.ready(timeout)
+    return endpoints, channels, per_peer
+
+
+def payload_stride(total, size, ep):
+    return ((total + ep - 1) // ep) * size
+
+
+def run(args):
+    import torch
+    import torch_npu
+    import torch.distributed as dist
+    from deep_ep import _machine
+    from deep_ep._native import require_native
+    from deep_ep._runtime import endpoint as shmem_endpoint
+
+    local = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local)
+    dist.init_process_group("gloo", timeout=timedelta(seconds=args.timeout))
+    rank, ep = dist.get_rank(), dist.get_world_size()
+    if ep not in EPS or args.ep not in (None, ep):
+        raise ValueError("torchrun WORLD_SIZE must match a supported EP")
+    grid = cases(args, ep)
+    selected = sorted({c[0] for c in grid})
+    core = require_native("POD-MicroBench")
+    import _pod
+
+    torch.empty(1, device="npu")  # establish the ACL context before opening SHMEM
+    physical = _machine.physical_device()
+    detected = _machine.detect_physical(physical, args.rootinfo)
+    if detected["machine_type"] != "mesh_clos":
+        raise ValueError(f"expected POD mesh_clos, detected {detected}")
+    device, edges = read_device(args.rootinfo, physical)
+    available = _pod.aic_count()
+    cores = available if args.aics is None else args.aics
+    if not 1 <= cores <= available:
+        raise ValueError(f"requested {cores} AICs, available {available}")
+    for mode in selected:
+        schedule(ep, 1, rank, cores, mode)  # check feasibility before opening any link
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    inventory = gather(dict(boot=boot, physical=physical, local_id=device["local_id"], aics=available,
+                            torch=str(torch.__version__), torch_npu=str(torch_npu.__version__), **detected))
+    validate_hosts(inventory)
+    endpoint = shmem_endpoint()
+    config = (grid, cores, args.batch, endpoint, args.timeout)
+    if any(v != config for v in gather(config)):
+        raise ValueError("rank arguments or AIC counts disagree")
+
+    # Both the MTE mappings and the URMA registrations cover this single persistent window.
+    max_span = max(ep * payload_stride(t, s, ep) for _, t, s, _ in grid)
+    alignment = 2 << 20
+    capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
+    half = capacity // 2
+    session = core.create_megamoe_runtime(rank, ep, capacity, endpoint, args.timeout, backend="mte")
+    base = core.megamoe_workspace_address(session)
+    stream = torch.npu.current_stream().npu_stream
+    timer = _pod.Timer()
+
+    def tensor(values, dtype):
+        return torch.tensor(values, dtype=dtype, device="npu")
+
+    tables = {}
+    links = {}
+    endpoints = {}
+    capabilities = {}
+    if any(m.startswith("mte") for m in selected):
+        tables[False] = tensor([_pod.peer_base(base, p) for p in range(ep)], torch.int64)
+    if any(m.startswith("urma") for m in selected):
+        endpoints, handles, links = connect(_pod, rank, ep, selected, inventory, device, edges, base, capacity, args.timeout)
+        tables[True] = tensor(handles, torch.int64)
+        depths = torch.zeros((3 * ep, 2), device="npu", dtype=torch.int32)
+        _pod.probe(stream, tables[True].data_ptr(), depths.data_ptr(), len(handles))
+        local_depths = depths.cpu().tolist()
+        for mode in selected:
+            if not mode.startswith("urma"):
+                continue
+            used = [local_depths[p*3 + RAILS.index(rail)] for p in range(ep) if p != rank
+                    for rail in paths(mode, rank, p)]
+            capabilities[mode] = list(map(min, zip(*used)))
+        all_caps = gather(capabilities)
+        capabilities = {m: list(map(min, zip(*(caps[m] for caps in all_caps)))) for m in capabilities}
+    grid, skipped = qualify(grid, capabilities)
+    all_links = gather(links)
+    _pod.fill(base, max_span, rank)
+    cache = {}
+    if rank == 0:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        directory = Path(args.output) / f"ep{ep}-{stamp}"
+        directory.mkdir(parents=True)
+        metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
+                        verified_bytes="all active receive slots and padding", selected=selected,
+                        order=grid, skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
+                        inventory=inventory, endpoints=all_links, capacity=capacity)
+        (directory / "run.json").write_text(json.dumps(metadata, indent=2))
+        raw = (directory / "cases.jsonl").open("w", buffering=1)
+        summary = (directory / "summary.csv").open("w", newline="", buffering=1)
+        writer = None
+        print(directory, flush=True)
+        if skipped:
+            print("Skipped queue settings", skipped, flush=True)
+
+    for mode, total, size, batch in grid:
+        key = mode, total
+        urma = mode.startswith("urma")
+        if key not in cache:
+            work = schedule(ep, total, rank, cores, mode)
+            counts, by_path = accounting(work, urma)
+            cache[key] = (tensor(encode(work), torch.int32), len(work), counts, by_path, work)
+        program, blocks, counts, by_path, work = cache[key]
+        stride = payload_stride(total, size, ep)
+        _pod.poison(base + half, ep * stride)
+        torch.npu.synchronize()
+        launch_args = (stream, base, half, tables[urma].data_ptr(), program.data_ptr(), blocks, rank,
+                       stride, size, batch, urma)
+        timer.run(*launch_args)
+        session.barrier()
+        incoming = [count(ep, total, p, rank) if p != rank else 0 for p in range(ep)]
+        _pod.verify(base + half, rank, stride, size, incoming)
+        times = []
+        for step in range(20):
+            elapsed = timer.run(*launch_args)
+            if step >= 10:
+                times.append(elapsed)
+        # One host collection after all samples, outside their event intervals.
+        local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
+                            wqes_per_doorbell=doorbells(work, batch))
+        results = gather(local_result)
+        if rank == 0:
+            samples = list(zip(*(r["times_us"] for r in results)))
+            sent = [sum(r["path_bytes"].values()) for r in results]
+            stats = round_stats(samples, sent)
+            case = dict(mode=mode, ep=ep, total=total, bytes_per_call=size, doorbell_batch=batch,
+                        aliases=loads().get(total, []), ranks=results, **stats)
+            raw.write(json.dumps(case) + "\n")
+            row = dict(mode=mode, ep=ep, assignments=total, bytes_per_call=size, doorbell_batch=batch,
+                       doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
+                       full_batches=sum(r["wqes_per_doorbell"].get(batch, 0) for r in results),
+                       sum_payload_bytes=sum(sent), min_rank_bytes=min(sent), max_rank_bytes=max(sent),
+                       **{k:v for k,v in stats.items() if not isinstance(v, list)})
+            if writer is None:
+                writer = csv.DictWriter(summary, fieldnames=row)
+                writer.writeheader()
+            writer.writerow(row)
+    dist.barrier()
+    endpoints.clear()
+    session.close()
+    dist.destroy_process_group()
+    if rank == 0:
+        raw.close()
+        summary.close()
+        if grid:
+            (directory / "COMPLETE").write_text(f"{len(grid)} cases, {len(skipped)} skipped mode/batch settings\n")
+    if not grid:
+        raise RuntimeError(f"no requested setting fits the queue depths: {skipped}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--plan", action="store_true", help="CPU-only case list and rank-level accounting")
+    p.add_argument("--ep", type=int, choices=EPS)
+    p.add_argument("--rank", type=int, default=0, help="rank to inspect with --plan")
+    p.add_argument("--aics", type=int, help="MTE core budget; URMA uses only its peer owners")
+    p.add_argument("--mode", nargs="+", choices=sorted(set(m for ep in EPS for m in modes(ep))))
+    p.add_argument("--total", type=int, nargs="+", help="BS * TopK per source rank")
+    p.add_argument("--bytes", dest="sizes", type=int, nargs="+", choices=SIZES)
+    p.add_argument("--batch", type=int, nargs="+", choices=BATCHES, default=BATCHES)
+    p.add_argument("--seed", type=int, default=17)
+    p.add_argument("--timeout", type=int, default=300)
+    p.add_argument("--output", default="results")
+    p.add_argument("--rootinfo", default="/etc/hccl_rootinfo.json")
+    args = p.parse_args()
+    if not 1 <= args.timeout <= 3600:
+        p.error("timeout must be in 1..3600")
+    if args.plan:
+        ep = args.ep or 8
+        for mode, total, size, batch in cases(args, ep):
+            work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode)
+            calls, by_path = accounting(work, mode.startswith("urma"))
+            print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads().get(total, []),
+                                  bytes_per_call=size, core_calls=calls, doorbell_batch=batch,
+                                  wqes_per_doorbell=doorbells(work, batch), path_bytes={p:n*size for p,n in by_path.items()})))
+    else:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,95 @@
+# POD-MicroBench
+
+Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从本地 GM 向其他 rank 写数据，MTE 走 GM → UB → peer GM，URMA 由 AIV 写 Hcomm SQ 的 WRITE WQE。每次远端 DataCopy 或每条 WQE 的有效载荷恰好等于所选字节数。测试范围是通信提交与完成，未包含路由计算、GEMM、量化、接收方消费或 combine 归约。
+
+## 测试矩阵
+
+| 项 | 默认取值 |
+| --- | --- |
+| 每 rank 的 BS | 1、8、16、32、64 |
+| TopK | 6、8、12、16 |
+| 每次写的 KiB（1024 B） | 1、1.5、2、3、3.5、4、5、6、8、10、12 |
+| EP | 8、16、32、64，每台 8 个连续 rank |
+| URMA 每次 doorbell 的 WQE 上限 | 8、16、32、64，末批按实际条数提交 |
+| 每个 case | 一次独立的数据校验，随后 warmup 10 轮，正式测 10 轮 |
+
+20 个 BS/TopK 组合合并为 14 个不同的乘积。同一乘积使用完全相同的均衡整数路由，输出保留全部 BS/TopK 别名。一次 torchrun 运行一个 EP，创建一个 SHMEM 窗口，一次性建立所选模式需要的所有 peer/EID 通道，之后只换设备侧任务表。所有门限都受支持时，EP8/16/32/64 分别有 1386、770、770、924 个 case。设置相同 seed 时所有 rank 按相同乱序运行。
+
+| 模式 | 建链与核分工 |
+| --- | --- |
+| `mte` | SHMEM 自动选择机内 fullmesh、机间 CLOS。连续行区间散列到可用 AIC，各核写次数相差至多 1；按核错开 peer 访问次序。使用两个 12 KiB UB 槽流水搬运。 |
+| `mte-group32`（仅 EP64） | 与 `mte` 使用相同的核分工和链路。每核先处理同一 32-rank 组的 peer，排空自己的 MTE 流水，再处理跨组 peer。组内含跨机器通信，物理路径仍由 SHMEM 选择。 |
+| `urma-mesh`（仅 EP8） | 每个远端 peer 有一个 AIV owner 和一条 fullmesh QP。 |
+| `urma-hybrid`（仅 EP8） | **每个 peer 都建三条通道**。同一个 AIV 将该 peer 的数据分给 fullmesh、6 口 CLOS、2 口 CLOS 三条队列。默认份额 4:3:1；先准备各队列 WQE，随后连续敲对应 doorbell。每条有至少 3 个写单元的边保证三路均有数据。1～2 个写单元按整数分配，不填充流量。 |
+| `urma`（EP16/32/64） | 机内逐 peer 匹配直接 mesh 边。机间按 rootinfo 中声明的 6 口和 2 口 EID 选择两组 CLOS 端点。每个远端八卡节点分配 6/2 个 peer，双端映射一致。EP64 每 rank 对机外 56 个 peer 的分配为 42/14。 |
+
+设备 kernel 使用 `__mix__(1, 2)`，只有 subblock 1 通信。URMA 在 EP8/16/32 分别使用 7/15/31 个 AIC，在 EP64 使用 32 个 AIC（31 核各处理两个 peer，一核处理一个）。程序在建链前查询可用物理核数。比如只有 28 个 AIC 时，EP32 和 EP64 的指定 URMA 分工无法成立；这时可用 `--mode mte` 单测 MTE，EP64 可再加 `mte-group32`。MTE 默认用全部 AIC。对比相同核预算时可通过 `--aics` 指定，例如 EP8 取 7。
+
+## 构建与运行
+
+离线列矩阵和跑单元测试只需 Python 3.9+。
+
+```bash
+python -m unittest -v
+python bench.py --plan --ep 64 --rank 0 --mode urma --total 1024 --bytes 3584
+```
+
+真机需要 Linux、Ascend950 POD、匹配的 CANN 9.2 工具链、PyTorch/torch_npu、Gloo、pybind11 和包含 MegaMoE 的 ascend-deepep wheel。通过参考实现构建一次 wheel 后，微基准只编译一个设备 kernel 库和一个 Python 原生扩展。DirectUrmaLane 使用该版本的 ChannelEntity、SQ/CQ 和 WQE 布局。各节点使用相同的 SDK、wheel 和本工程版本。[上游源码与构建入口](https://github.com/lueelu/DeepEP/tree/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe)
+
+```bash
+# 已有对应 wheel 时，从构建本工程这一步开始。
+git clone https://github.com/lueelu/DeepEP.git DeepEP
+git -C DeepEP checkout f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21
+# 先在当前 shell 加载本机 CANN set_env.sh，并激活安装 torch_npu 的 Python 环境
+bash DeepEP/experiments/megamoe/scripts/build.sh
+
+git clone https://github.com/SimpleBrightMan/POD-MicroBench.git
+cd POD-MicroBench
+python build.py
+```
+
+若 wheel 使用 dynamic SHMEM metadata，构建时设置 `SHMEM_ROOT` 指向同版本 SDK（含 `lib/libshmem_device.a`）；运行时使用 DeepEP wheel 自带的 SHMEM。原生扩展在创建对称窗口前加载。
+
+先在一台八卡机器上执行带真实数据校验的 EP8 小测。下面示例的每条边有 128 个写单元，足以观察三路分流及尾批。
+
+```bash
+export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29630
+torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
+```
+
+完整矩阵按 EP 启动。在每台机器上执行同一命令，`NODE_RANK` 分别为 0 到 `NNODES-1`，`MASTER_ADDR` 取各机可访问的 rank 0 IPv4，`NNODES` 对应取 1、2、4、8。为 torchrun、SHMEM 和 SHMEM 的附加监听保留互不冲突的端口。
+
+```bash
+export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:29630"
+torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29600 bench.py --ep "$((NNODES*8))"
+```
+
+可用 `--mode`、`--total`（BS × TopK）、`--bytes`、`--batch` 缩小矩阵，例如 `--mode urma --total 512 1024 --bytes 2048 4096 --batch 16 32`。默认从 `/etc/hccl_rootinfo.json` 和它引用的拓扑文件解析物理设备、peer 直连端口和 EID。支持用 `--rootinfo` 指定实际文件。缺少能唯一匹配的 UBC_CTP 端点时会报错。可从 `run.json` 核对各 rank 的实际建链 EID 和端口。
+
+## 统计与校验
+
+每个 case 先用带源 rank 和字偏移的模式初始化的数据执行一次通信，目的区域事先填入哨兵值。全部 rank 完成后，在计时外逐字校验每个源的有效行、自发自收槽和未使用的行。MTE 写完排空流水，URMA 在最终返回前 drain 每条 SQ 对应的 CQ。URMA 固定每 8 条 WQE 及末尾不足 8 条时生成一次带序 CQE，各门限沿用相同策略。设备探测每条队列的 SQ/CQ 深度，若某门限连满批所需的空间都不足，则整项跳过并在元数据说明原因。
+
+正式轮中，各 rank 在同一 stream 上先进入 SHMEM barrier，再用两个 ACL event 包围一个通信 kernel。时长包括 kernel 启动、AIV 提交、流水或完成队列排空。统计使用每个 rank 自己的 event 差值。跨 rank 收集、校验、建链和下一轮 barrier 在计时区间外。设备 event 精度、空载启动开销、rank 从 barrier 释放的时间差都会影响小包结果。
+
+默认输出到 rank 0 的 `results/ep*-*/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `run.json` | 核数、拓扑来源、端点端口、队列深度、被跳过的门限、随机种子和 case 顺序 |
+| `cases.jsonl` | 各 rank 的 10 个原始时长、每个通信核的调用次数、按路径分配的 payload 字节、按任务表计算的实际每批条数直方图，以及逐轮的最大值和极差 |
+| `summary.csv` | 每个 case 一行，包括所有 rank 的时间均值、逐轮最慢 rank 时间的均值、逐轮 rank 极差的均值、payload 带宽、门铃数与满批数 |
+| `COMPLETE` | 本次入选矩阵已结束，列出完成 case 数及因队列容量跳过的模式/门限数 |
+
+令 `t[i,r]` 为第 i 轮 rank r 的设备耗时（µs）。`mean_slowest_us = mean_i(max_r t[i,r])`，`mean_range_us = mean_i(max_r t[i,r] - min_r t[i,r])`。聚合有效带宽为各发送 rank 的有效字节和除以 `1000 × mean_slowest_us`（十进制 GB/s）。分子只计出卡 payload 一次。该分母使用逐轮最慢 rank 的本地耗时，不能解析实际跨卡启动偏移。路径字节和门铃直方图来自已提交的工作描述，物理端口利用率需要设备计数器交叉验证。
+
+## 这组实验能回答什么
+
+- **均衡模型的边界。** 每 rank 有 T = BS × TopK 个专家分派，一个分派对应一个写单元。每个源和每个目的都有 T 个整数分派，全局自发自收恰有 T 个，全局出卡恰有 T × (EP−1) 个。每 rank 的出卡数与 T × (EP−1)/EP 相差小于 1。真实 dispatch 若对同一 token 落到同一 rank 的多个专家去重，或专家负载有热点，需要用实际的 token→peer 计数重新解释结果。
+- **包长与总字节量耦合。** 固定 BS/TopK 扫包长时，出卡总字节随之增长。要观察同等流量下的粒度成本，可取同一 EP 的 T=512、4 KiB 与 T=1024、2 KiB 配对，两者每个 peer 的总字节一致。默认矩阵已包含这两个点。
+- **门铃门限的有效范围。** 最大 T 为 1024，EP8/16/32/64 单 peer 最多有 128/64/32/16 条 WQE。EP8 混合还会进一步拆到三条 SQ。不同 peer、路径和轮次各自收尾。EP64 即使设备支持 64 条门限，16/32/64 三档在最大负载的实际批长也同为 16；小负载下 8 档也可能与其余档相同。对比前看 `wqes_per_doorbell` 和 `full_batches`。
+- **EP64 的两种 MTE 排序。** 32-rank 组是软件调度组，内部仍包含四台八卡机器。两项共用相同的物理链路、字节数、每核任务和 UB 槽数，差异来自 peer 访问顺序和单核阶段边界。
+- **延迟和带宽的适用范围。** 这组均值适合看稳态趋势。正式轮仅 10 次，不能据此估算 P99。若均值差异和逐轮波动接近，可换 seed 重跑整组，保留原始轮次和最慢 rank 身份。生产 MegaMoE 的通信计算重叠、热点拥塞及端口线速需要独立观测。
+
+本版已在 CPU 上核对整数流量守恒、所有 rank/peer 写区间、单核所有权、三路分配、门限资格与统计公式。真机编译、EID 可达性和有效带宽需在目标 POD 验证。设备 WQE 辅助代码取自固定版本的 [MegaMoE transport](https://github.com/lueelu/DeepEP/blob/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp)，遵循仓内 LICENSE。
