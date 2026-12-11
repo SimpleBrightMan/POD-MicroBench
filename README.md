@@ -64,15 +64,28 @@ torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 40
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
 ```
 
-完整矩阵按 EP 启动。在每台机器上执行同一命令，`NODE_RANK` 分别为 0 到 `NNODES-1`，`MASTER_ADDR` 取各机可访问的 rank 0 IPv4，`NNODES` 对应取 1、2、4、8。为 torchrun、SHMEM 和 SHMEM 的附加监听保留互不冲突的端口。
+### 主节点启动 2、4、8 机
+
+在节点 0 进入共享盘上的 POD-MicroBench 根目录。所有节点（含容器内）须以同一绝对路径读写该目录。入口 `run_multinode.sh` 每机启动 8 个 rank，机器数 2、4、8 分别对应 EP16、EP32、EP64。节点 0 在本机执行，其余节点通过免密 SSH 启动。默认按[参考脚本](https://github.com/SimpleBrightMan/DeepGEMM-Ascend/blob/4faba984a7103a5d45ac6f05b7ee1c00ff14fcf2/run_ep64_fp8_combine.sh)的节点顺序取前 N 台。
 
 ```bash
-export DEEPEP_SHMEM_ENDPOINT="tcp://${MASTER_ADDR}:29630"
-export HCCL_NPU_SOCKET_PORT_RANGE=34000-34127
-export HCCL_HOST_SOCKET_PORT_RANGE=34200-34327
-torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
-  --master-addr="$MASTER_ADDR" --master-port=29600 bench.py --ep "$((NNODES*8))"
+# 在主节点的共享工程目录执行。Python 和 CANN 路径均为必填。
+bash run_multinode.sh 2 --python /home/tpr/envs/deepep --cann /home/tpr/cann
+bash run_multinode.sh 4 --python /home/tpr/envs/deepep/bin/python --cann /home/tpr/cann/cann/set_env.sh
+bash run_multinode.sh 8 --python /home/tpr/envs/deepep --cann /home/tpr/cann --container deepep_test
 ```
+
+默认在宿主机运行。指定 `--container NAME` 时，所有节点通过 `docker exec` 使用各自已运行的同名容器，Python、CANN 及可选 `SHMEM_ROOT` 均填写容器内路径。共享扩展只在节点 0 的所选环境中构建一次。各节点的架构、Python ABI、CANN 与 DeepEP 版本需兼容。已有匹配构建时加 `--skip-build`。如果 wheel 需要外部 SHMEM，在主节点预先 `export SHMEM_ROOT=/实际/SDK/目录`。
+
+可用 `--hosts` 给出恰好 N 个 SSH 地址，以节点 0 开头，允许 `user@host`。首地址是主机名或 SSH 别名时，显式提供各节点可达的 `--master-addr IPv4`。例如下面在另一个二机集群上做一次小规模校验：
+
+```bash
+bash run_multinode.sh 2 --hosts root@node0,root@node1 --master-addr 10.0.0.10 \
+  --python /opt/env/bin/python --cann /opt/ascend/set_env.sh --container bench --skip-build \
+  -- --verify-only --total 256 --bytes 4096 --batch 8
+```
+
+分隔符 `--` 后的参数原样传给 `bench.py`。每次运行在共享盘 `results/launch-ep*-*/` 下生成各节点的 `nodeN.log` 及 rank 0 的结果子目录。启动器打印具体路径；若某节点失败，将通知同一运行中的其他节点退出。默认 torchrun 端口 29600、SHMEM 端口 29630，SHMEM 同时需要 29632；可用 `--master-port`、`--shmem-port` 调整。
 
 可用 `--mode`、`--total`（BS × TopK）、`--bytes`、`--batch` 缩小矩阵，例如 `--mode urma --total 512 1024 --bytes 2048 4096 --batch 16 32`。默认从 `/etc/hccl_rootinfo.json` 和它引用的拓扑文件解析物理设备、peer 直连端口和 EID。支持用 `--rootinfo` 指定实际文件。缺少能唯一匹配的 UBC_CTP 端点时会报错。可从 `run.json` 核对各 rank 的实际建链 EID 和端口。
 
