@@ -30,9 +30,10 @@ EP4/8 默认每 rank 的 BS × TopK 选取 8、256、512、768、1024、1536、2
 
 ## 构建与运行
 
-离线列矩阵和跑单元测试只需 Python 3.9+。
+离线列矩阵只需 Python 3.9+。运行测试及生成报表时，先在对应 Python 环境安装仓库声明的报表依赖。
 
 ```bash
+python -m pip install -r requirements-report.txt
 python -m unittest -v
 python bench.py --plan --ep 64 --rank 0 --mode urma --total 1024 --bytes 3584
 ```
@@ -102,6 +103,22 @@ torch.npu.synchronize()
 | `COMPLETE` | 本次入选矩阵已结束，列出完成 case 数及因队列容量跳过的模式/门限数 |
 
 令 `t[i,r]` 为第 i 轮 rank r 的设备耗时（µs）。`mean_slowest_us = mean_i(max_r t[i,r])`，`mean_range_us = mean_i(max_r t[i,r] - min_r t[i,r])`。聚合有效带宽为各发送 rank 的有效字节和除以 `1000 × mean_slowest_us`（十进制 GB/s）。分子只计出卡 payload 一次。该分母使用逐轮最慢 rank 的本地耗时，不能解析实际跨卡启动偏移。路径字节和门铃直方图来自已提交的工作描述，物理端口利用率需要设备计数器交叉验证。
+
+## 自动 Excel 报表
+
+在测试使用的 Python 环境中执行一次 `python -m pip install -r requirements-report.txt`。性能作业释放通信资源后，rank 0 自动将 `bandwidth.xlsx` 写入本次结果目录，然后生成 `COMPLETE`。`--verify-only` 在 `verify-ep*-*/verification.xlsx` 记录校验通过项和跳过设置。`--plan` 仅输出 CPU 计划。
+
+在「不分组对比」或「分组对比」修改黄色的 EP、BS、TopK 和单次发送量（字节）。每行对应一条 URMA 链路和一个 WQE/commit 门限。红底是本行较快方，蓝底是较慢方。顶部显示最匹配场景中的最快配置。Excel / WPS 打开时重算查询公式，各 EP 的 MTE / URMA 明细矩阵保存实测带宽、负载别名、各卡均时与逐轮 rank 极差。
+
+优先使用同一作业内 MTE 与 URMA 均有数据的点。保持门铃门限，在可用包长中就近取值，再优先同 EP、同分组。同范围内选取 `|实测 BS×TopK − 输入 BS×TopK|` 最小的负载，等距优先较小乘积，再取较近 EP。「测量状态」和来源列标出近邻、跨 EP 和跨分组参考。只测一种方式时可在明细页查看全部结果，单侧数据不参与胜负排名。
+
+历史结果也可重建或跨 EP 合并：
+
+```bash
+python report_xlsx.py "$EP4_RUN" "$EP8_RUN" -o results/EP4-EP8.xlsx
+```
+
+每个变量指向含 `run.json` 和 `cases.jsonl` 的具体性能结果目录。导出校验 case 顺序、rank 数、采样轮数和有效字节。合并时遇到相同 EP、模式、乘积、载荷和门限的重复记录会报错，需从重复实验中选定一份。单卡带宽从各 rank 的原始耗时复算，支持早期缺少 `mean_card_payload_GBs` 字段的结果。
 
 ## 这组实验能回答什么
 

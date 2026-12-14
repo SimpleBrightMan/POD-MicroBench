@@ -170,4 +170,5 @@ while ((${#pids[@]})); do
     done
     if ((${#pids[@]})); then sleep 1; fi
 done
-printf 'Finished EP%d. Logs and rank-0 output: %s\n' "$((nodes*8))" "$run"
+printf 'Finished EP%d. Node logs: %s\n' "$((nodes*8))" "$run"
+awk '/\/(bandwidth|verification)\.xlsx$/ {path=$0} END {if (path) print "Workbook: " path}' "$run/node0.log"

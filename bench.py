@@ -165,6 +165,8 @@ def read_samples(directory, case_count):
 
 
 def run(args):
+    # Preflight the report dependency before acquiring devices or entering collectives.
+    from report_xlsx import export_runs, verify_report
     # Native launches enter ACL directly. Dispatch torch.exp on this same host
     # thread, so a framework task-queue worker cannot enqueue it after the kernel.
     os.environ["TASK_QUEUE_ENABLE"] = "0"
@@ -269,6 +271,13 @@ def run(args):
         dist.destroy_process_group()
         raise RuntimeError(f"no requested setting fits the queue depths: {skipped}")
 
+    if rank == 0:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        prefix = "verify-" if args.verify_only else ""
+        directory = Path(args.output) / f"{prefix}ep{ep}-{stamp}"
+        directory.mkdir(parents=True)
+        print(directory, flush=True)
+
     if args.verify_only:
         for (_, total, size, _), launch in zip(grid, launches):
             _pod.poison(base + half, max_span)
@@ -284,7 +293,9 @@ def run(args):
         session.close()
         dist.destroy_process_group()
         if rank == 0:
+            verify_report(ep, grid, skipped, directory / "verification.xlsx")
             print(f"Verified all {len(grid)} selected cases; skipped settings: {skipped}", flush=True)
+            print(directory / "verification.xlsx", flush=True)
         return
 
     hccl_group = dist.new_group(backend="hccl")
@@ -292,9 +303,6 @@ def run(args):
     exp_input = torch.zeros((20000, 30000), dtype=torch.float32, device="npu")
     exp_output = torch.empty_like(exp_input)
     if rank == 0:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        directory = Path(args.output) / f"ep{ep}-{stamp}"
-        directory.mkdir(parents=True)
         metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
                         timing="profiler pod_transfer duration (us)", exp_shape=[20000, 30000], exp_dtype="float32",
                         exp_repeats=20, stride=stride, selected=selected, mte_ub_slots=4,
@@ -306,7 +314,6 @@ def run(args):
         raw = (directory / "cases.jsonl").open("w", buffering=1)
         summary = (directory / "summary.csv").open("w", newline="", buffering=1)
         writer = None
-        print(directory, flush=True)
         if skipped:
             print("Skipped queue settings", skipped, flush=True)
 
@@ -361,7 +368,9 @@ def run(args):
     if rank == 0:
         raw.close()
         summary.close()
+        export_runs([directory], directory / "bandwidth.xlsx")
         (directory / "COMPLETE").write_text(f"{len(grid)} cases, {len(skipped)} skipped mode/batch settings\n")
+        print(directory / "bandwidth.xlsx", flush=True)
 
 
 def main():

@@ -31,9 +31,14 @@
 
 ```bash
 # 在共享仓库根目录设置。路径按实际宿主机或容器内环境填写。
-COMMON=(--python /home/tpr/envs/deepep --cann /home/tpr/cann)
-# 使用各机已运行的同名容器时，取消下一行注释：
-# COMMON+=(--container deepep_test)
+PY_BIN=/home/tpr/envs/deepep/bin/python
+COMMON=(--python "$PY_BIN" --cann /home/tpr/cann)
+REPORT_PY=("$PY_BIN")
+# 容器运行时设置 CONTAINER_NAME（如 deepep_test），同时用于离线合并。
+if [[ -n ${CONTAINER_NAME:-} ]]; then
+    COMMON+=(--container "$CONTAINER_NAME")
+    REPORT_PY=(docker exec -w "$PWD" "$CONTAINER_NAME" "$PY_BIN")
+fi
 # wheel 使用外部 SHMEM SDK 时，在这里指定与 wheel 匹配的 SDK：
 # export SHMEM_ROOT=/path/to/shmem-sdk
 
@@ -59,10 +64,12 @@ bash run_multinode.sh 2 "${COMMON[@]}" -- "${SMOKE[@]}"
 bash run_multinode.sh 4 "${COMMON[@]}" --skip-build -- "${SMOKE[@]}"
 bash run_multinode.sh 8 "${COMMON[@]}" --skip-build -- "${SMOKE[@]}"
 
-# 每个 EP 一次完整 sweep；在同一作业中完成 EP64 的四个模式。
+# 把本次 3 份性能结果放在一个新的共享目录，避免混入历史重复作业。
+combined=$(mktemp -d "$PWD/results/suite-XXXXXXXX")
 for nodes in 2 4 8; do
-    bash run_multinode.sh "$nodes" "${COMMON[@]}" --skip-build
+    bash run_multinode.sh "$nodes" "${COMMON[@]}" --skip-build -- --output "$combined"
 done
+"${REPORT_PY[@]}" report_xlsx.py "$combined"/ep*-* -o "$combined/EP16-EP32-EP64.xlsx"
 ```
 
 正确性作业对每个 case 执行一次真实通信，逐字检查接收数据及未使用区域。上面的小测覆盖稀疏边、BS2048 × TopK6、BS4096 × TopK16 和最大窗口。容量支持时，EP16 和 EP32 的节点 0 日志应包含 `Verified all 18 selected cases`，EP64 应包含 `Verified all 36 selected cases`。
@@ -83,7 +90,17 @@ python bench.py --plan --ep 64 --rank 0 --mode urma urma-group32 --total 65536 -
 
 ## 4. 验收与最终交付
 
-记录每次启动打印的 `results/launch-ep*-*/`，内有 `nodeN.log`。正式结果在其 `ep*-时间戳/` 子目录中，含 `COMPLETE`、`run.json`、`cases.jsonl`、`summary.csv`。失败时从报错节点的日志定位。正确性作业以所有节点成功退出及 `node0.log` 的校验通过行验收。
+每次性能作业都会由 rank 0 在本次 `ep*-时间戳/` 下自动生成 `bandwidth.xlsx`；正确性作业在 `verify-ep*-时间戳/` 下生成 `verification.xlsx`。实际运行测试的 Python 环境需要 openpyxl（`python -m pip install -r requirements-report.txt`）。
+
+三个 EP 都完成后，在共享工程根目录用以下命令生成合并交付版。三个变量填写本次选定的性能结果子目录（含 `run.json` 和 `cases.jsonl`），合并不占用 NPU：
+
+```bash
+python report_xlsx.py "$EP16_RUN" "$EP32_RUN" "$EP64_RUN" -o results/EP16-EP32-EP64.xlsx
+```
+
+合并版在「分组对比」「不分组对比」中提供四项输入、最快配置、红蓝胜负色和缺测近邻参考。参考行列明实际来源的 EP、分组、乘积、字节及链路；计算分组收益时选标为「实测」的配对点。
+
+记录启动器打印的节点日志目录和 Workbook 路径。上面全量批次的结果位于 `$combined/ep*-时间戳/`，含 `bandwidth.xlsx`、`COMPLETE`、`run.json`、`cases.jsonl`、`summary.csv`。失败时从报错节点的日志定位。正确性作业以所有节点成功退出及 `node0.log` 的校验通过行验收。
 
 1. 对每个完整性能作业核对 `COMPLETE` 的 case 数、`run.json.order` 的长度及两份结果的数据行数。3 个 EP 都要覆盖上表的相应模式、两档大 BS、四种 TopK、11 种包长。门限因队列容量被跳过时记录 `run.json.skipped` 及 `min_sq_cq`。EP32/64 的指定 URMA 分工分别要求至少 31/32 个 AIC，缺少的模式标为未测。
 2. 每个 case 应有 EP 个 rank，每个 rank 有 10 个正的有限耗时。EP64 的分组与不分组按 `(T, bytes_per_call, doorbell_batch)` 配对，在每个 rank 对比 `core_calls`、`path_bytes`、`wqes_per_doorbell`，这三项应相等。队列深度不足时，两种 URMA 模式复用相同通道，支持的配对门限也应相同。
