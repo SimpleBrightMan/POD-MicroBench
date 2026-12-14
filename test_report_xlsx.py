@@ -5,7 +5,7 @@ import unittest
 
 from openpyxl import load_workbook
 
-from report_xlsx import export_runs, read_run, verify_report
+from report_xlsx import SLOT_COLORS, SLOT_SUMMARY, TIE_COLOR, export_runs, read_run, verify_report
 from plan import HALF_SYNC, RANK_SYNC
 
 
@@ -40,7 +40,15 @@ class ReportTests(unittest.TestCase):
             wb = load_workbook(path)
             self.addCleanup(wb.close)
             self.assertEqual([s.title for s in wb if s.sheet_state == "visible"],
-                             ["不分组对比", "分组对比", "EP4-MTE", "EP4-URMA", "EP64-MTE", "EP64-URMA"])
+                             ["不分组对比", "分组对比", "EP4-MTE", "EP4-URMA", "EP64-MTE", "EP64-URMA", SLOT_SUMMARY])
+            summary = wb[SLOT_SUMMARY]
+            self.assertEqual(wb.active, summary)
+            self.assertAlmostEqual(summary["E9"].value, expected)
+            self.assertIn("4槽＊", summary["E9"].number_format)
+            self.assertEqual(summary["E9"].fill.fgColor.rgb[-6:], SLOT_COLORS[4])
+            self.assertEqual(summary["E10"].value, "未测")
+            self.assertAlmostEqual(summary["E11"].value, expected)
+            self.assertTrue(summary.row_dimensions[11].hidden)
             source = list(wb["实测索引"].values)
             self.assertEqual([r[1:3] for r in source[1:]], [(0,4), (0,64), (1,64)])
             self.assertAlmostEqual(wb["EP4-MTE"]["E8"].value, expected)
@@ -93,6 +101,10 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(wb["实测索引"][col+"2"].data_type, "f")
             mte = wb["EP64-MTE"]
             self.assertEqual(len({mte[f"E{i}"].fill.fgColor.rgb for i in (8,12,16)}), 3)
+            winner = wb[SLOT_SUMMARY]["E9"]
+            self.assertEqual(winner.fill.fgColor.rgb[-6:], TIE_COLOR)
+            self.assertIn("6/4/2槽", winner.number_format)
+            self.assertNotIn("＊", winner.number_format)
 
     def test_verification_only_reports_outcome_and_skips(self):
         with TemporaryDirectory() as tmp:

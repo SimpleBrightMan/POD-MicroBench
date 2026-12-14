@@ -117,6 +117,8 @@ torch.npu.synchronize()
 
 ## 自动 Excel 报表
 
+打开含 MTE 结果的工作簿，首页「MTE槽位汇总」按 EP、分组和作业分别展示同一负载的最快实测带宽。行是单卡发射次数，列是单次写入量。每格保留 GB/s 数值并标出获胜槽数，紫色为 6 槽、绿色为 4 槽、橙色为 2 槽，灰色为并列。星号表示只测了部分槽位。展开行左侧的 + 可看该点 6、4、2 槽的各自实测值。
+
 在测试使用的 Python 环境中执行一次 `python -m pip install -r requirements-report.txt`。性能作业释放通信资源后，rank 0 自动将 `bandwidth.xlsx` 写入本次结果目录，然后生成 `COMPLETE`。`--verify-only` 在 `verify-ep*-*/verification.xlsx` 记录校验通过项和跳过设置。`--plan` 仅输出 CPU 计划。
 
 在「不分组对比」或「分组对比」修改黄色的 EP、BS、TopK 和单次发送量（字节）。每行对应一条 URMA 链路和一个 WQE/commit 门限。红底是本行较快方，蓝底是较慢方。顶部显示最匹配场景中的最快配置。Excel / WPS 打开时重算查询公式，各 EP 的 MTE / URMA 明细矩阵保存实测带宽、负载别名、各卡均时与逐轮 rank 极差。

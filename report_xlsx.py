@@ -18,6 +18,8 @@ from plan import BATCHES, EPS, HALF_SYNC, RANK_SYNC, MTE_SLOTS, SIZES, modes, ro
 
 PAGES = ("不分组对比", "分组对比")
 SLOT_COLORS = {6: "DAC8F1", 4: "A8DCCC", 2: "FFD7A1"}
+SLOT_SUMMARY = "MTE槽位汇总"
+TIE_COLOR = "DCE2E7"
 SYNC_COLORS = {"urma": "E1E9EF", "urma-group32": "B7D9F3", RANK_SYNC: "D6D2F4", HALF_SYNC: "FFE5B5"}
 ROUTES = {"mte": "MTE", "mte-group32": "MTE 分组",
           RANK_SYNC: "分组 / 单 rank 软同步", HALF_SYNC: "分组 / 半区 32 rank 同步",
@@ -125,6 +127,67 @@ def sheet(wb, name, title, widths):
 
 def number_range(a, b):
     return a if a == b else f"{a}–{b}"
+
+
+def slot_summary(wb, points):
+    blocks = defaultdict(lambda: defaultdict(dict))
+    for p in points:
+        if p.slots:
+            blocks[p.ep, p.mode, p.fabric, p.run][p.total, p.size][p.slots] = p
+    if not blocks:
+        return
+    sizes = sorted({size for block in blocks.values() for _, size in block})
+    ws = sheet(wb, SLOT_SUMMARY, "MTE 最优实测槽位与单卡上行带宽（GB/s）",
+               [18, 20, 18] + [21] * len(sizes))
+    ws["B3"] = "每格显示最高实测带宽和对应槽数。左侧 + 可展开该负载的 6、4、2 槽带宽。"
+    ws["B4"] = "＊ 表示仅测了部分槽位。按原始带宽判定，并列时列出全部同值槽位。"
+    for col, slots in enumerate(MTE_SLOTS, 2):
+        heading(ws, 6, [f"{slots} 槽最快"], start=col, color=SLOT_COLORS[slots])
+    heading(ws, 6, ["并列最快"], start=5, color=TIE_COLOR)
+    heading(ws, 7, ["BS × TopK", "单卡远端写次数", "槽位"] + [f"{s/1024:g} KiB" for s in sizes])
+    ws.freeze_panes = "E8"
+    ws.sheet_properties.outlinePr.summaryBelow = False
+    row = 8
+    rail_names = {"mesh": "fullmesh", "clos6": "CLOS6", "clos2": "CLOS2"}
+    for (ep, mode, fabric, run), block in sorted(blocks.items()):
+        group = "分组 32" if mode == "mte-group32" else "不分组"
+        label = f"EP{ep}  ·  {group}"
+        if fabric:
+            label += "  ·  同作业 URMA " + " + ".join(rail_names.get(r, r) for r in fabric.split("+"))
+        ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=4)
+        heading(ws, row, [label], color="D4E3EE")
+        ws.cell(row, 2).alignment = Alignment(horizontal="left", vertical="center")
+        ws.cell(row, 5, Path(run).name)
+        row += 1
+        for total in sorted({t for t, _ in block}):
+            present = [block[total, size] for size in sizes if (total, size) in block]
+            sample = next(iter(present[0].values()))
+            ws.cell(row, 2, total)
+            ws.cell(row, 3, number_range(min(sample.calls), max(sample.calls)))
+            ws.cell(row, 4, "实测最快")
+            for offset, slots in enumerate(MTE_SLOTS, 1):
+                ws.cell(row + offset, 4, f"{slots} 槽")
+            for col, size in enumerate(sizes, 5):
+                rates = {slots: p.stats["mean_card_payload_GBs"]
+                         for slots, p in block.get((total, size), {}).items()}
+                for offset, slots in enumerate(MTE_SLOTS, 1):
+                    detail = ws.cell(row + offset, col, rates.get(slots, "未测"))
+                    detail.number_format = "0.00"
+                if not rates:
+                    ws.cell(row, col, "未测")
+                    continue
+                best = max(rates.values())
+                winners = [s for s in MTE_SLOTS if rates.get(s) == best]
+                name = "/".join(map(str, winners)) + "槽"
+                marker = "＊" if len(rates) < len(MTE_SLOTS) else ""
+                cell = ws.cell(row, col, best)
+                cell.number_format = f'0.00" · {name}{marker}"'
+                cell.fill = fill(SLOT_COLORS[winners[0]] if len(winners) == 1 else TIE_COLOR)
+            ws.row_dimensions.group(row+1, row+len(MTE_SLOTS), hidden=True)
+            ws.row_dimensions[row].collapsed = True
+            row += 1 + len(MTE_SLOTS)
+        row += 1
+    wb.active = ws
 
 
 def detail_sheet(wb, points, ep, transport):
@@ -431,6 +494,7 @@ def export_runs(directories, output):
         comparison(wb, points, keys, grouped)
         wb.move_sheet(PAGES[grouped], offset=int(grouped)-wb.sheetnames.index(PAGES[grouped]))
     wb.active = wb["不分组对比"]
+    slot_summary(wb, points)
     wb.calculation.fullCalcOnLoad = True
     save(wb, output)
 
