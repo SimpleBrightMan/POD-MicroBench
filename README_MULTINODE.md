@@ -4,13 +4,13 @@
 
 ## 1. 测什么
 
-| 节点数 / EP | 默认模式 | URMA 每 rank 的通信 AIV | 全量 case 数 |
+| 节点数 / EP | 默认模式 | URMA 每 rank 的通信 AIV | 首轮 case 数 |
 |---|---|---:|---:|
 | 2 / 16 | `mte`、`urma` | 15 | 1,100 |
 | 4 / 32 | `mte`、`urma` | 31 | 1,100 |
-| 8 / 64 | `mte`、`mte-group32`、`urma`、`urma-group32` | 32 | 2,200 |
+| 8 / 64 | 首轮 MTE、MTE 分组、URMA 不分组、URMA 单核排空；后续按条件加单 rank 和半区同步 | 32 | 880 |
 
-数量按所有 SQ/CQ 均支持门铃门限计算。MTE 每个参与的 AIC 使用一个 AIV，外发使用四个 UB 槽。URMA 在 EP64 由 31 个 AIV 各管两个 peer，一个 AIV 管一个 peer；机内 7 个 peer 用 fullmesh，机外 56 个按 42/14 分到 6 口和 2 口 CLOS。每种 URMA 模式都扫每 8、16、32、64 条 WQE 敲一次 SQ doorbell。
+数量假设队列深度支持所选门限。EP64 的 URMA 各模式固定每 **16 WQE/commit**（尾批照常提交）；EP16/32 默认扫 8、16、32、64。EP64 由 31 个 AIV 各管两个 peer，一个 AIV 管一个；7 个机内 peer 用 fullmesh，56 个机外 peer 按 42/14 分到 6/2 口 CLOS。
 
 - **每卡 BS** 取 1、8、16、32、64、**2048、4096**，每个 BS 均覆盖 TopK 6、8、12、16。
 - **单次远端写入量**取 1、1.5、2、3、3.5、4、5、6、8、10、12 KiB，1 KiB = 1024 B。命令行 `--bytes` 的单位是字节。
@@ -21,11 +21,18 @@
 | 2048 | 12288 | 16384 | 24576 | 32768 |
 | 4096 | 24576 | 32768 | 49152 | 65536 |
 
-**EP64 分组的含义**：rank 0–31 与 32–63 各为一个调度组，每组含四台机器。`urma` 在一个 AIV 上交错准备其负责的 SQ，同批敲门铃，最后排空。`urma-group32` 先把同组 peer 的数据提交完，包括不足一批的尾部，等本核这部分 CQ 完成后才向跨组 peer 写 WQE。只有跨组任务的核可直接开始。两项使用相同 owner、EID、QP、行区间、载荷、门铃门限和 CQE 策略。MTE 对照使用相同的两组，阶段交界处排空本核四槽。两种传输都没有组间全核或全 rank 屏障。
+### 自适应条件与实际屏障
+
+指标取每个 case 的实测 `mean_card_payload_GBs`。默认阈值 **3%**，通过 `--plateau-pct` 调整。一次建链，最多三轮性能 sweep。每轮结束后 rank 0 根据实测带宽选择下一轮并广播名单，避免各 rank 排入不同的同步 kernel。
+
+- **MTE**：按全体 rank 的最小 UB 容量，按单次写字节数选择能容纳的最大 6/4/2 槽。首轮对每个点分别找「同发射次数、小包长」和「同包长、少发射次数」的已测候选，取带宽最高的候选作参考。大点增益 ≤3%（含下降）才降低一档重测。若四槽相对同一 case 六槽仍未提升超过 3%，再测两槽。最小点没有更小参照时保留首轮结果。两种 MTE 调度分别判定。手工只测一档可用 `--mte-slots 2|4|6`。
+- **EP64 URMA**：0–31 和 32–63 各为一个半区。首轮对同一 T、包长测 `urma`（两条 SQ 交错提交）和 `urma-group32`（单核先排空半区内的 CQ）。二者相对带宽差的**绝对值** ≤3% 时，才测 `urma-rank-group32`；若它与前一档单核排空也相差 ≤3%，再测 `urma-half-group32`。增幅或降幅超出阈值都停止升级。单独点名一种模式即可直接测该模式。
+- **rank 软同步**：同半区的本核数据排空后，所有 32 个 AIV 各做一次 atomicAdd，空负载的核也参加。计数初值为 1，第 e 次屏障等待条件为 `counter <= e × 32`，每次未满足等待 64 个 SystemCycle 再读。第一次到 33 释放，整段运行复用单调递增计数。
+- **半区同步**：完成上述 rank 内到齐后，每 rank 的一个 AIV 通过 MTE3 向本半区另外 31 个 rank 的独立缓存行发送该轮 epoch。它等到本地 31 个入站槽均达到本轮 epoch 后，发布本 rank 的放行标记，各核才开始跨半区发送。控制区和 payload 分开，flag 流量只计入耗时。
 
 ## 2. 从共享目录启动
 
-首次测试先重新编译原生扩展。当前 URMA 实现将一批 WQE 在 UB 中组好，用 MTE3 发布到 SQ，仅队列本阶段最后一条 WQE 使用 SO，途中仍按原频率请求 CQE。检查性能作业的 `run.json.urma_sq_policy` 为 `ub-batch-tail-so`，分组与不分组对照使用同一份构建。
+首次测试重新编译扩展（本次改变了 kernel ABI）。检查 `run.json.urma_sq_policy` 为 `ub-batch-tail-so`。所有 URMA 对照共用 owner、EID、QP、WQE/CQE 策略和 payload 布局。同步模式额外需要 MTE 映射和独立的 flag 区。
 
 在节点 0 的**宿主机**打开 Bash，进入所有主机及目标容器都能以相同绝对路径读写的工程根目录，使用带 `urma-group32` 的版本。记录 `git rev-parse HEAD`。每台机器需要兼容的 Ascend950 POD、CANN、torch/torch_npu、PyBind11、带 MegaMoE 的 DeepEP，控制面使用 Gloo，前置 all-reduce 使用 HCCL。主节点需能免密 SSH 到其余节点。
 
@@ -50,7 +57,7 @@ git rev-parse HEAD
 
 默认 torchrun 占 29600，SHMEM 占 29630 和 29632；可用 `--master-port`、`--shmem-port` 更改。启动器默认设置 HCCL 设备端口范围 34000–34127、主机端口范围 34200–34327、`HCCL_OP_EXPANSION_MODE=AIV`。遇到端口冲突，选择各节点可用的范围。建议记录开跑时及测试期间的 `npu-smi info`，标记同卡其他任务。
 
-最大 case 每卡发送与接收各预留 768 MiB，对称窗口合计 **1.5 GiB**。超过 1 GiB 时使用通用 MTE SHMEM Runtime，用同一窗口完成全部测试。前置 Exp 另需两块 20000 × 30000 的 FP32 张量，合计 4.8 GB。各节点还需留出 profiler 的临时目录空间。
+最大 case 每卡发送与接收各预留 768 MiB，payload 窗口合计 **1.5 GiB**。EP64 软同步额外分配按 2 MiB 对齐的控制区，用于 rank 到齐计数、各核 epoch、半区入站 flag 与本地放行标记。超过 1 GiB 时使用通用 MTE SHMEM Runtime。前置 Exp 另需两块 20000 × 30000 的 FP32 张量，合计 4.8 GB。
 
 ## 3. 先校验，再跑性能
 
@@ -59,7 +66,7 @@ git rev-parse HEAD
 ```bash
 # 开启失败即停；使用默认节点顺序时可直接执行本段。
 set -e
-SMOKE=(--verify-only --total 6 12288 65536 --bytes 1536 12288 --batch 8 64)
+SMOKE=(--verify-only --total 6 12288 65536 --bytes 1536 12288 --batch 16)
 bash run_multinode.sh 2 "${COMMON[@]}" -- "${SMOKE[@]}"
 bash run_multinode.sh 4 "${COMMON[@]}" --skip-build -- "${SMOKE[@]}"
 bash run_multinode.sh 8 "${COMMON[@]}" --skip-build -- "${SMOKE[@]}"
@@ -72,21 +79,21 @@ done
 "${REPORT_PY[@]}" report_xlsx.py "$combined"/ep*-* -o "$combined/EP16-EP32-EP64.xlsx"
 ```
 
-正确性作业对每个 case 执行一次真实通信，逐字检查接收数据及未使用区域。上面的小测覆盖稀疏边、BS2048 × TopK6、BS4096 × TopK16 和最大窗口。容量支持时，EP16 和 EP32 的节点 0 日志应包含 `Verified all 18 selected cases`，EP64 应包含 `Verified all 36 selected cases`。
+正确性作业不按带宽筛选，逐字检查所有可执行的候选深度与同步模式。上例覆盖稀疏边、两档大 BS 和最大窗口。六槽及队列均可用时，EP16/32/64 应分别验证 24、24、60 个变体。
 
-正式作业的顺序为一次 HCCL all-reduce、一次 `torch.npu.synchronize()`、20 次 Exp，然后每个 case 连续 20 次通信。前 10 次预热，后 10 次计入结果。建链和任务表 H2D 在整批提交前完成，轮间和 case 间没有显式 H2D、D2H、计时 event 或设备同步。
+每个性能 sweep 开头做一次 HCCL all-reduce、一次 `torch.npu.synchronize()` 和 20 次 Exp，然后每个入选 case 连续 20 次通信，前 10 次预热，后 10 次计时。链路和全部任务表在首轮前准备好；筛选发生在两次 sweep 之间，每个 sweep 内不插入额外的 host 同步。
 
 单独复查 EP64 大 BS 对照可执行：
 ```bash
 bash run_multinode.sh 8 "${COMMON[@]}" --skip-build -- \
-  --mode urma urma-group32 --total 12288 16384 24576 32768 49152 65536 --bytes 4096 --batch 8 16 32 64
+  --mode urma urma-group32 urma-rank-group32 urma-half-group32 --total 12288 16384 24576 32768 49152 65536 --bytes 4096 --batch 16
 ```
 
 可在有 Python 的节点离线核对计划：
 ```bash
-python bench.py --plan --ep 64 --rank 0 --mode urma urma-group32 --total 65536 --bytes 12288 --batch 64
+python bench.py --plan --ep 64 --rank 0 --total 65536 --bytes 12288 --batch 16
 ```
-此时每卡有 63 × 1024 = **64,512** 次远端写。`phase_calls` 应分别为 `[64512]`、`[31744, 32768]`，两种模式均有 1,008 个满 64 条的 SQ 门铃。小负载如 T=1024 时每 peer 仅 16 条 WQE，解读门限效果时查看实际批长。
+此时每卡有 63 × 1024 = **64,512** 次远端写。不分组与分组的 `phase_calls` 分别为 `[64512]`、`[31744, 32768]`，均有 4,032 个满 16 条的 SQ 门铃。离线计划标注首轮或条件候选，实际测量清单以 `run.json.order` 为准。
 
 ## 4. 验收与最终交付
 
@@ -101,6 +108,8 @@ python report_xlsx.py "$EP16_RUN" "$EP32_RUN" "$EP64_RUN" -o results/EP16-EP32-E
 合并版在「分组对比」「不分组对比」中提供四项输入、最快配置、红蓝胜负色和缺测近邻参考。参考行列明实际来源的 EP、分组、乘积、字节及链路；计算分组收益时选标为「实测」的配对点。
 
 记录启动器打印的节点日志目录和 Workbook 路径。上面全量批次的结果位于 `$combined/ep*-时间戳/`，含 `bandwidth.xlsx`、`COMPLETE`、`run.json`、`cases.jsonl`、`summary.csv`。失败时从报错节点的日志定位。正确性作业以所有节点成功退出及 `node0.log` 的校验通过行验收。
+
+按 `run.json.passes` 检查各轮实测数量，`order` 中每项依次是模式、T、字节数、门限、槽数（URMA 槽数字段为 0）。`candidates` 是容量筛选后的全集，`unmeasured` 记录未触发复测的候选及原因。逐轮复测的前项、参考项、实测带宽和变化百分比在 `cases.jsonl.trigger`。Excel 的 MTE 数据格按六槽紫、四槽绿、两槽橙着色，S 列注明同点最快的实测 MTE 槽数。EP64 分组页按单核排空、rank 同步、半区同步分行；未触发的同步档若借用其他模式作参考，会在来源分组列标明。只有标为实测的行可用于归因。
 
 1. 对每个完整性能作业核对 `COMPLETE` 的 case 数、`run.json.order` 的长度及两份结果的数据行数。3 个 EP 都要覆盖上表的相应模式、两档大 BS、四种 TopK、11 种包长。门限因队列容量被跳过时记录 `run.json.skipped` 及 `min_sq_cq`。EP32/64 的指定 URMA 分工分别要求至少 31/32 个 AIC，缺少的模式标为未测。
 2. 每个 case 应有 EP 个 rank，每个 rank 有 10 个正的有限耗时。EP64 的分组与不分组按 `(T, bytes_per_call, doorbell_batch)` 配对，在每个 rank 对比 `core_calls`、`path_bytes`、`wqes_per_doorbell`，这三项应相等。队列深度不足时，两种 URMA 模式复用相同通道，支持的配对门限也应相同。

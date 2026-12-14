@@ -159,16 +159,34 @@ static void verify(uintptr_t dst, unsigned rank, size_t stride, size_t bytes, co
 }
 
 static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t table, uint64_t program,
-                    unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma)
+                    unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma,
+                    unsigned slots, unsigned sync, unsigned halfRanks, uintptr_t controlPeers)
 {
     if (urma && (batch == 0 || batch > kMaxWqesPerDoorbell)) throw std::invalid_argument("invalid WQE batch size");
-    BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma};
+    if (!urma && slots != 2 && slots != 4 && slots != 6) throw std::invalid_argument("invalid MTE ring depth");
+    if (sync && (!urma || batch != 16 || sync > 2 || !controlPeers || !cores || cores > 32 ||
+                 !halfRanks || halfRanks > 32 || rank >= 2*halfRanks))
+        throw std::invalid_argument("invalid synchronization geometry");
+    BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma,
+                   slots, sync, halfRanks, controlPeers};
     pod_launch(reinterpret_cast<aclrtStream>(stream), args);
 }
 
 PYBIND11_MODULE(_pod, m)
 {
     m.attr("supports_urma_group32") = true;
+    m.attr("control_bytes") = kControlBytes;
+    m.def("ub_bytes", []() {
+        uint64_t bytes = 0;
+        platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, bytes);
+        return bytes;
+    });
+    m.def("init_control", [](uintptr_t addr) {
+        uint32_t one = 1;
+        check(aclrtMemset(reinterpret_cast<void*>(addr), kControlBytes, 0, kControlBytes), "clear barrier state");
+        check(aclrtMemcpy(reinterpret_cast<void*>(addr), sizeof(one), &one, sizeof(one),
+                          ACL_MEMCPY_HOST_TO_DEVICE), "initialize biased arrival count");
+    });
     m.attr("urma_sq_policy") = "ub-batch-tail-so";
     m.def("aic_count", []() {
         auto* p = platform_ascendc::PlatformAscendCManager::GetInstance();

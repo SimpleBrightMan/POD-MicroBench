@@ -6,6 +6,7 @@ import unittest
 from openpyxl import load_workbook
 
 from report_xlsx import export_runs, read_run, verify_report
+from plan import HALF_SYNC, RANK_SYNC
 
 
 def fixture(root, ep, modes):
@@ -63,6 +64,33 @@ class ReportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected 2 cases"):
                 export_runs([run], path)
             self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_adaptive_slot_colors_and_ep64_sync_rows(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = fixture(root, 64, ["mte-group32", "urma-group32", RANK_SYNC, HALF_SYNC])
+            original = [json.loads(line) for line in (run/"cases.jsonl").read_text().splitlines()]
+            records = []
+            for c in original:
+                for slots in ([6,4,2] if c["mode"].startswith("mte") else [0]):
+                    records.append(dict(c, pass_no=1, mte_slots=slots, doorbell_batch=0 if slots else 16))
+            meta = json.loads((run/"run.json").read_text())
+            meta["order"] = [[c[k] for k in ("mode","total","bytes_per_call","doorbell_batch","mte_slots")] for c in records]
+            (run/"run.json").write_text(json.dumps(meta))
+            (run/"cases.jsonl").write_text("".join(json.dumps(c)+"\n" for c in records))
+            export_runs([run], root/"report.xlsx")
+            wb = load_workbook(root/"report.xlsx")
+            self.addCleanup(wb.close)
+            ws = wb["分组对比"]
+            self.assertEqual([ws[f"C{i}"].value for i in (14,15,16)], [16]*3)
+            self.assertIn("单核", ws["B14"].value)
+            self.assertIn("rank", ws["B15"].value)
+            self.assertIn("半区", ws["B16"].value)
+            self.assertIn("MAX(Q2:S2)", wb["实测索引"]["F2"].value)
+            for col in "HOPQRS":
+                self.assertEqual(wb["实测索引"][col+"2"].data_type, "f")
+            mte = wb["EP64-MTE"]
+            self.assertEqual(len({mte[f"E{i}"].fill.fgColor.rgb for i in (8,12,16)}), 3)
 
     def test_verification_only_reports_outcome_and_skips(self):
         with TemporaryDirectory() as tmp:

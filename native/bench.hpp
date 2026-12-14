@@ -2,6 +2,11 @@
 #include <cstdint>
 
 constexpr uint32_t kMaxWqesPerDoorbell = 64;
+// One cache line per scalar semaphore, per-core epoch and incoming half-rank flag.
+constexpr uint32_t kControlLine = 128;
+constexpr uint32_t kEpochBaseLine = 2;  // Lines 0 and 1 hold arrivals and release.
+constexpr uint32_t kInboxBaseLine = kEpochBaseLine + 32;
+constexpr uint32_t kControlBytes = (kInboxBaseLine + 32) * kControlLine;
 
 struct BenchArgs {
     uint64_t window;       // [source (half bytes), receive]
@@ -14,6 +19,10 @@ struct BenchArgs {
     uint32_t bytes;        // bytes per network write
     uint32_t batch;        // WQEs per doorbell
     uint32_t urma;
+    uint32_t slots;
+    uint32_t sync;         // 0: local drain; 1: rank; 2: rank and half
+    uint32_t halfRanks;
+    uint64_t controlPeers;
 };
 
 struct Span {

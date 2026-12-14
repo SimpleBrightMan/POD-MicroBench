@@ -11,7 +11,8 @@ from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from plan import BATCHES, CQ_INTERVAL, EPS, POD_TOTALS, RAILS, SIZES, count, loads, modes, paths, round_stats, schedule
+from adaptive import candidates, first_pass, followups
+from plan import BATCHES, CQ_INTERVAL, EPS, HALF_SYNC, MTE_SLOTS, POD_TOTALS, RAILS, RANK_SYNC, SIZES, count, loads, modes, paths, round_stats, schedule
 from topology import read_device, resolve
 
 
@@ -23,10 +24,15 @@ def cases(args, ep):
     totals = args.total or (POD_TOTALS if ep in (4, 8) else aliases)
     if set(totals) - aliases.keys():
         raise ValueError(f"supported BS × TopK products: {list(aliases)}")
+    batches = sorted(set(args.batch or BATCHES))
+    if ep == 64 and any(m.startswith("urma") for m in selected):
+        if args.batch and batches != [16]:
+            raise ValueError("EP64 URMA synchronization experiment requires --batch 16")
+        batches = [16]
     grid = [(mode, total, size, batch)
             for mode in dict.fromkeys(selected) for total in sorted(set(totals))
             for size in sorted(set(args.sizes or SIZES))
-            for batch in (sorted(set(args.batch)) if mode.startswith("urma") else [0])]
+            for batch in (batches if mode.startswith("urma") else [0])]
     random.Random(args.seed).shuffle(grid)
     return grid
 
@@ -164,6 +170,28 @@ def read_samples(directory, case_count):
     return [[r[1] for r in records[i + 10:i + 20]] for i in range(0, len(records), 20)]
 
 
+def profile_pass(profiler, torch, dist, args, ep, rank, pass_no, hccl_group, token, exp_input, exp_output, launches, enqueue):
+    if args.pipe_profile:
+        trace_path = Path(args.pipe_profile) / f"ep{ep}-rank{rank}-{os.getpid()}-pass{pass_no}"
+        trace_path.mkdir(parents=True)
+        trace_dir = nullcontext(str(trace_path))
+    else:
+        trace_dir = TemporaryDirectory(prefix=f"pod-profile-r{rank}-")
+    with trace_dir as trace:
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+            on_trace_ready=profiler.tensorboard_trace_handler(trace),
+            experimental_config=profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level1 if args.pipe_profile else profiler.ProfilerLevel.Level0,
+                **({"aic_metrics": profiler.AiCMetrics.PipeUtilization} if args.pipe_profile else {}),
+                export_type=profiler.ExportType.Text),
+        ):
+            submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, enqueue)
+            # The final case has been enqueued. Flush once before profile export.
+            torch.npu.synchronize()
+        return read_samples(trace, len(launches))
+
+
 def run(args):
     # Preflight the report dependency before acquiring devices or entering collectives.
     from report_xlsx import export_runs, verify_report
@@ -190,6 +218,8 @@ def run(args):
     core = require_native("POD-MicroBench")
     import _pod
 
+    if not hasattr(_pod, "control_bytes"):
+        raise RuntimeError("adaptive slots and barrier ABI require rebuilding the native extension")
     sq_policy = getattr(_pod, "urma_sq_policy", None)
     if any(m.startswith("urma") for m in selected) and sq_policy != "ub-batch-tail-so":
         raise RuntimeError("URMA needs the UB-batched native kernel; rebuild without --skip-build")
@@ -207,11 +237,11 @@ def run(args):
     for mode in selected:
         schedule(ep, 1, rank, cores, mode)  # check feasibility before opening any link
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    inventory = gather(dict(boot=boot, physical=physical, local_id=device["local_id"], aics=available,
+    inventory = gather(dict(boot=boot, physical=physical, local_id=device["local_id"], aics=available, ub_bytes=_pod.ub_bytes(),
                             torch=str(torch.__version__), torch_npu=str(torch_npu.__version__), **detected))
     validate_hosts(inventory)
     endpoint = shmem_endpoint()
-    config = (grid, cores, args.batch, endpoint, args.timeout, args.verify_only, bool(args.pipe_profile))
+    config = (grid, cores, args.mte_slots, args.plateau_pct, endpoint, args.timeout, args.verify_only, bool(args.pipe_profile))
     if any(v != config for v in gather(config)):
         raise ValueError("rank arguments or AIC counts disagree")
 
@@ -223,6 +253,9 @@ def run(args):
     alignment = 2 << 20
     capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
     half = capacity // 2
+    sync_needed = any(m in selected for m in (RANK_SYNC, HALF_SYNC))
+    if sync_needed:
+        capacity += ((_pod.control_bytes + alignment - 1) // alignment) * alignment
     session = create_window(core, rank, ep, capacity, endpoint, args.timeout)
     base = core.megamoe_workspace_address(session)
     stream = torch.npu.current_stream().npu_stream
@@ -230,6 +263,12 @@ def run(args):
     def tensor(values, dtype):
         return torch.tensor(values, dtype=dtype, device="npu")
 
+    control = None
+    if sync_needed:
+        _pod.init_control(base + 2*half)
+        control = tensor([_pod.peer_base(base + 2*half, p) if
+                          p == rank or (HALF_SYNC in selected and p//32 == rank//32) else 0
+                          for p in range(ep)], torch.int64)
     tables = {}
     links = {}
     endpoints = {}
@@ -254,8 +293,11 @@ def run(args):
     all_links = gather(links)
     _pod.fill(base, max_span, rank)
     cache = {}
-    launches = []
-    for mode, total, size, batch in grid:
+    ub_bytes = min(item["ub_bytes"] for item in inventory)
+    all_cases = candidates(grid, ub_bytes, args.mte_slots)
+    launches = {}
+    for case in all_cases:
+        mode, total, size, batch, slots = case
         key = mode, total
         urma = mode.startswith("urma")
         if key not in cache:
@@ -263,8 +305,9 @@ def run(args):
             counts, by_path = accounting(work, urma)
             cache[key] = (tensor(encode(work), torch.int32), counts, by_path, work)
         program, counts, _, _ = cache[key]
-        launches.append((stream, base, half, tables[urma].data_ptr(), program.data_ptr(), len(counts),
-                         rank, stride, size, batch, urma))
+        sync = {RANK_SYNC: 1, HALF_SYNC: 2}.get(mode, 0)
+        launches[case] = (stream, base, half, tables[urma].data_ptr(), program.data_ptr(), len(counts),
+                          rank, stride, size, batch, urma, slots, sync, ep//2, control.data_ptr() if sync else 0)
     if not grid:
         endpoints.clear()
         session.close()
@@ -279,7 +322,7 @@ def run(args):
         print(directory, flush=True)
 
     if args.verify_only:
-        for (_, total, size, _), launch in zip(grid, launches):
+        for (_, total, size, _, _), launch in launches.items():
             _pod.poison(base + half, max_span)
             torch.npu.synchronize()
             dist.barrier()
@@ -293,8 +336,8 @@ def run(args):
         session.close()
         dist.destroy_process_group()
         if rank == 0:
-            verify_report(ep, grid, skipped, directory / "verification.xlsx")
-            print(f"Verified all {len(grid)} selected cases; skipped settings: {skipped}", flush=True)
+            verify_report(ep, all_cases, skipped, directory / "verification.xlsx")
+            print(f"Verified all {len(all_cases)} eligible variants; skipped settings: {skipped}", flush=True)
             print(directory / "verification.xlsx", flush=True)
         return
 
@@ -305,9 +348,11 @@ def run(args):
     if rank == 0:
         metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
                         timing="profiler pod_transfer duration (us)", exp_shape=[20000, 30000], exp_dtype="float32",
-                        exp_repeats=20, stride=stride, selected=selected, mte_ub_slots=4,
+                        exp_repeats=20, stride=stride, selected=selected, mte_slot_depths=list(MTE_SLOTS),
+                        forced_mte_slots=args.mte_slots, control_bytes=_pod.control_bytes if sync_needed else 0,
+                        ub_bytes=ub_bytes, plateau_pct=args.plateau_pct, candidates=all_cases, passes=[],
                         pipe_profile=bool(args.pipe_profile),
-                        order=grid, skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
+                        order=[], skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
                         urma_sq_policy=sq_policy if True in tables else None,
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
@@ -317,49 +362,50 @@ def run(args):
         if skipped:
             print("Skipped queue settings", skipped, flush=True)
 
-    profiler = torch_npu.profiler
-    if args.pipe_profile:
-        trace_path = Path(args.pipe_profile) / f"ep{ep}-rank{rank}-{os.getpid()}"
-        trace_path.mkdir(parents=True)
-        trace_dir = nullcontext(str(trace_path))
-    else:
-        trace_dir = TemporaryDirectory(prefix=f"pod-profile-r{rank}-")
-    with trace_dir as trace:
-        with profiler.profile(
-            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
-            on_trace_ready=profiler.tensorboard_trace_handler(trace),
-            experimental_config=profiler._ExperimentalConfig(
-                profiler_level=profiler.ProfilerLevel.Level1 if args.pipe_profile else profiler.ProfilerLevel.Level0,
-                **({"aic_metrics": profiler.AiCMetrics.PipeUtilization} if args.pipe_profile else {}),
-                export_type=profiler.ExportType.Text),
-        ):
-            submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, _pod.enqueue)
-            # The final case has been enqueued. Flush once before profile export.
-            torch.npu.synchronize()
-        local_times = read_samples(trace, len(grid))
-
-    for (mode, total, size, batch), times in zip(grid, local_times):
-        _, counts, by_path, work = cache[mode, total]
-        # All device work and trace parsing have completed before host aggregation.
-        local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
-                            wqes_per_doorbell=doorbells(work, batch))
-        results = gather(local_result)
+    first = first_pass(all_cases)
+    pending = first
+    rates = {}
+    reasons = {}
+    pass_no = 0
+    while pending:
+        pass_no += 1
         if rank == 0:
-            samples = list(zip(*(r["times_us"] for r in results)))
-            sent = [sum(r["path_bytes"].values()) for r in results]
-            stats = round_stats(samples, sent)
-            case = dict(mode=mode, ep=ep, total=total, bytes_per_call=size, doorbell_batch=batch,
-                        aliases=loads(ep)[total], ranks=results, **stats)
-            raw.write(json.dumps(case) + "\n")
-            row = dict(mode=mode, ep=ep, assignments=total, bytes_per_call=size, doorbell_batch=batch,
-                       doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
-                       full_batches=sum(r["wqes_per_doorbell"].get(batch, 0) for r in results),
-                       sum_payload_bytes=sum(sent), min_rank_bytes=min(sent), max_rank_bytes=max(sent),
-                       **{k:v for k,v in stats.items() if not isinstance(v, list)})
-            if writer is None:
-                writer = csv.DictWriter(summary, fieldnames=row)
-                writer.writeheader()
-            writer.writerow(row)
+            metadata["passes"].append(dict(pass_no=pass_no, count=len(pending)))
+            metadata["order"].extend(pending)
+            (directory / "run.json").write_text(json.dumps(metadata, indent=2))
+            print(f"Profiling pass {pass_no}: {len(pending)} variants", flush=True)
+        local_times = profile_pass(torch_npu.profiler, torch, dist, args, ep, rank, pass_no, hccl_group,
+                                   token, exp_input, exp_output, [launches[c] for c in pending], _pod.enqueue)
+        for case_key, times in zip(pending, local_times):
+            mode, total, size, batch, slots = case_key
+            _, counts, by_path, work = cache[mode, total]
+            # All device work and trace parsing have completed before host aggregation.
+            local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
+                                wqes_per_doorbell=doorbells(work, batch))
+            results = gather(local_result)
+            if rank == 0:
+                samples = list(zip(*(r["times_us"] for r in results)))
+                sent = [sum(r["path_bytes"].values()) for r in results]
+                stats = round_stats(samples, sent)
+                rates[case_key] = stats["mean_card_payload_GBs"]
+                case = dict(mode=mode, ep=ep, mte_slots=slots, pass_no=pass_no, trigger=reasons.get(case_key),
+                            total=total, bytes_per_call=size, doorbell_batch=batch, aliases=loads(ep)[total],
+                            ranks=results, **stats)
+                raw.write(json.dumps(case) + "\n")
+                row = dict(mode=mode, ep=ep, mte_slots=slots, pass_no=pass_no, assignments=total, bytes_per_call=size, doorbell_batch=batch,
+                           doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
+                           full_batches=sum(r["wqes_per_doorbell"].get(batch, 0) for r in results),
+                           sum_payload_bytes=sum(sent), min_rank_bytes=min(sent), max_rank_bytes=max(sent),
+                           **{k:v for k,v in stats.items() if not isinstance(v, list)})
+                if writer is None:
+                    writer = csv.DictWriter(summary, fieldnames=row)
+                    writer.writeheader()
+                writer.writerow(row)
+        # All ranks next enqueue exactly the same kernels and barrier epochs.
+        decisions = [followups(all_cases, first, rates, args.plateau_pct) if rank == 0 else None]
+        dist.broadcast_object_list(decisions, src=0)
+        reasons = decisions[0]
+        pending = list(reasons)
     dist.barrier()
     endpoints.clear()
     session.close()
@@ -368,8 +414,11 @@ def run(args):
     if rank == 0:
         raw.close()
         summary.close()
+        metadata["unmeasured"] = []
+        followups(all_cases, first, rates, args.plateau_pct, metadata["unmeasured"])
+        (directory / "run.json").write_text(json.dumps(metadata, indent=2))
         export_runs([directory], directory / "bandwidth.xlsx")
-        (directory / "COMPLETE").write_text(f"{len(grid)} cases, {len(skipped)} skipped mode/batch settings\n")
+        (directory / "COMPLETE").write_text(f"{len(rates)} measured variants in {pass_no} passes, {len(skipped)} skipped settings\n")
         print(directory / "bandwidth.xlsx", flush=True)
 
 
@@ -384,23 +433,32 @@ def main():
     p.add_argument("--mode", nargs="+", choices=sorted(set(m for ep in EPS for m in modes(ep))))
     p.add_argument("--total", type=int, nargs="+", help="BS * TopK per source rank")
     p.add_argument("--bytes", dest="sizes", type=int, nargs="+", choices=SIZES)
-    p.add_argument("--batch", type=int, nargs="+", choices=BATCHES, default=BATCHES)
+    p.add_argument("--batch", type=int, nargs="+", choices=BATCHES, help="EP64 URMA is fixed to 16")
+    p.add_argument("--plateau-pct", type=float, default=3.0, help="relative bandwidth threshold in percent")
+    p.add_argument("--mte-slots", type=int, choices=MTE_SLOTS, help="force one MTE depth instead of adaptive retests")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--output", default="results")
     p.add_argument("--rootinfo", default="/etc/hccl_rootinfo.json")
     args = p.parse_args()
+    if not 0 <= args.plateau_pct < 100:
+        p.error("--plateau-pct must be in [0,100)")
     if not 1 <= args.timeout <= 3600:
         p.error("timeout must be in 1..3600")
     if args.plan:
         ep = args.ep or 8
-        for mode, total, size, batch in cases(args, ep):
+        # Offline plan assumes six slots fit. Runtime probes the smallest UB across ranks.
+        planned = candidates(cases(args, ep), 6 * max(SIZES), args.mte_slots)
+        initial = set(first_pass(planned))
+        for case in planned:
+            mode, total, size, batch, slots = case
             work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode)
             calls, by_path = accounting(work, mode.startswith("urma"))
             phase_calls = [sum(s.count for spans in work for s in spans if s.phase == phase)
                            for phase in range(2 if mode.endswith("-group32") else 1)]
             print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads(ep)[total],
                                   bytes_per_call=size, core_calls=calls, phase_calls=phase_calls, doorbell_batch=batch,
+                                  mte_slots=slots, selection="initial" if case in initial else "conditional",
                                   wqes_per_doorbell=doorbells(work, batch), path_bytes={p:n*size for p,n in by_path.items()})))
     else:
         run(args)

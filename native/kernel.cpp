@@ -5,8 +5,8 @@
 #include "direct_lane.hpp"
 using namespace AscendC;
 
+template <unsigned slots>
 struct MtePipe {
-    static constexpr unsigned slots = 4;
     bool busy[slots] = {};
     unsigned next = 0;
 
@@ -22,7 +22,7 @@ struct MtePipe {
     {
         const unsigned slot = next++ % slots;
         Wait(slot);
-        LocalTensor<uint8_t> ub(TPosition::VECIN, slot * 12288, bytes);
+        LocalTensor<uint8_t> ub(TPosition::VECIN, slot * bytes, bytes);
         GlobalTensor<uint8_t> from, to;
         from.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(src));
         to.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(dst));
@@ -43,10 +43,11 @@ struct MtePipe {
     }
 };
 
+template <unsigned slots>
 __aicore__ inline void RunMte(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
 {
     auto* bases = reinterpret_cast<__gm__ uint64_t*>(a.table);
-    MtePipe pipe;
+    MtePipe<slots> pipe;
     uint32_t phase = 0;
     for (uint32_t i = 0; i < size; ++i) {
         uint32_t peer = spans[i].peer, first = spans[i].first, count = spans[i].count;
@@ -105,17 +106,64 @@ __aicore__ inline void RunUrmaPhase(const BenchArgs& a, __gm__ Span* spans, uint
     for (uint32_t i = 0; i < size; ++i) lanes[i].Drain();
 }
 
-__aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t size)
+__aicore__ inline void Backoff64()
 {
-    // Only this AIV's queues participate. A phase's final (ordered, signalled)
-    // WQE has completed before any WQE in the next phase can be written.
-    for (uint32_t first = 0; first < size;) {
-        uint32_t phase = spans[first].phase;
-        uint32_t end = first + 1;
-        while (end < size && spans[end].phase == phase) ++end;
-        RunUrmaPhase(a, spans + first, end - first);
-        first = end;
+    const uint64_t start = GetSystemCycle();
+    while (GetSystemCycle() - start < 64U) {}
+}
+
+__aicore__ inline void PhaseBarrier(const BenchArgs& a, uint32_t core)
+{
+    auto* peers = reinterpret_cast<__gm__ uint64_t*>(a.controlPeers);
+    auto* local = reinterpret_cast<__gm__ int32_t*>(asc_load_dev(peers + a.rank));
+    constexpr uint32_t step = kControlLine / sizeof(int32_t);
+    auto* sequence = local + (kEpochBaseLine + core) * step;
+    int32_t epoch = ReadGmByPassDCache(sequence) + 1;
+    asc_store_dev(sequence, epoch);
+    // All owners (including owners with zero payload) arrive once per launch.
+    // Counter starts at one. First EP64 launch releases at 33, then 65, ...
+    AtomicAdd(local, int32_t(1));
+    while (ReadGmByPassDCache(local) <= epoch * static_cast<int32_t>(a.cores)) Backoff64();
+    if (a.sync == 1) return;
+
+    auto* released = local + step;
+    if (core == 0) {
+        uint32_t first = a.rank / a.halfRanks * a.halfRanks;
+        uint32_t mySlot = a.rank - first;
+        LocalTensor<int32_t> flag(TPosition::VECCALC, 0, 8);
+        for (unsigned i = 0; i < 8; ++i) flag.SetValue(i, epoch);
+        SetFlag<HardEvent::S_MTE3>(0);
+        WaitFlag<HardEvent::S_MTE3>(0);
+        for (uint32_t peer = first; peer < first + a.halfRanks; ++peer) {
+            if (peer == a.rank) continue;
+            GlobalTensor<int32_t> dst;
+            dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(asc_load_dev(peers + peer))
+                                + (kInboxBaseLine + mySlot) * step);
+            dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+            DataCopy(dst, flag, 8);
+        }
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
+        for (uint32_t slot = 0; slot < a.halfRanks; ++slot) {
+            if (slot == mySlot) continue;
+            while (ReadGmByPassDCache(local + (kInboxBaseLine + slot) * step) < epoch) Backoff64();
+        }
+        asc_store_dev(released, epoch);
+        asc_sync_data_barrier(DSB_DDR);
+    } else {
+        while (ReadGmByPassDCache(released) < epoch) Backoff64();
     }
+}
+
+__aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t size, uint32_t core)
+{
+    // Always drain the owner's first phase. Stronger policies additionally
+    // rendezvous here even when the owner's first phase has no payload.
+    uint32_t split = 0;
+    while (split < size && spans[split].phase == 0) ++split;
+    if (split) RunUrmaPhase(a, spans, split);
+    if (a.sync) PhaseBarrier(a, core);
+    if (split < size) RunUrmaPhase(a, spans + split, size - split);
 }
 #endif
 
@@ -129,8 +177,10 @@ __mix__(1, 2) __global__ __aicore__ void pod_transfer(BenchArgs a)
         auto* offsets = reinterpret_cast<__gm__ uint32_t*>(a.program);
         auto* spans = reinterpret_cast<__gm__ Span*>(offsets + a.cores + 1);
         uint32_t first = offsets[core], n = offsets[core + 1] - first;
-        if (a.urma) RunUrma(a, spans + first, n);
-        else RunMte(a, spans + first, n);
+        if (a.urma) RunUrma(a, spans + first, n, core);
+        else if (a.slots == 6) RunMte<6>(a, spans + first, n);
+        else if (a.slots == 4) RunMte<4>(a, spans + first, n);
+        else RunMte<2>(a, spans + first, n);
     }
 #endif
 }

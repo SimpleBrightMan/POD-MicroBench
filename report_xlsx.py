@@ -14,10 +14,13 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter as letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from plan import BATCHES, EPS, SIZES, modes, round_stats
+from plan import BATCHES, EPS, HALF_SYNC, RANK_SYNC, MTE_SLOTS, SIZES, modes, round_stats
 
 PAGES = ("不分组对比", "分组对比")
-ROUTES = {"mte": "四槽 MTE", "mte-group32": "四槽 MTE 分组",
+SLOT_COLORS = {6: "DAC8F1", 4: "A8DCCC", 2: "FFD7A1"}
+SYNC_COLORS = {"urma": "E1E9EF", "urma-group32": "B7D9F3", RANK_SYNC: "D6D2F4", HALF_SYNC: "FFE5B5"}
+ROUTES = {"mte": "MTE", "mte-group32": "MTE 分组",
+          RANK_SYNC: "分组 / 单 rank 软同步", HALF_SYNC: "分组 / 半区 32 rank 同步",
           "urma": "机内 mesh / 机间 CLOS", "urma-group32": "机内 mesh / 机间 CLOS",
           "urma-mesh": "纯 fullmesh", "urma-hybrid": "fullmesh + CLOS6"}
 
@@ -36,6 +39,9 @@ class Point:
     core_range: tuple
     rank_us: list
     stats: dict
+    slots: int
+    pass_no: int
+    trigger: dict
 
 
 def read_run(directory):
@@ -48,7 +54,12 @@ def read_run(directory):
         for i, line in enumerate(stream):
             c = json.loads(line)
             mode, t, size, batch = (c[k] for k in ("mode", "total", "bytes_per_call", "doorbell_batch"))
-            if (i >= len(order) or order[i] != [mode, t, size, batch] or c["ep"] != ep
+            slots = c.get("mte_slots", meta.get("mte_ub_slots", 4) if mode.startswith("mte") else 0)
+            signature = [mode, t, size, batch]
+            if "mte_slots" in c:
+                signature.append(slots)
+            if (i >= len(order) or order[i] != signature or c["ep"] != ep
+                    or slots not in (MTE_SLOTS if mode.startswith("mte") else (0,))
                     or mode not in modes(ep) or len(c["ranks"]) != ep or size not in SIZES
                     or batch not in (BATCHES if mode.startswith("urma") else (0,))):
                 raise ValueError(f"{directory}: unexpected case or rank count at line {i+1}")
@@ -68,7 +79,8 @@ def read_run(directory):
             stats = round_stats(list(zip(*times)), sent)
             points.append(Point(str(directory), meta.get("urma_sq_policy") or "未记录",
                                 ep, mode, t, size, batch, c["aliases"], calls,
-                                (min(core_counts), max(core_counts)), list(map(mean, times)), stats))
+                                (min(core_counts), max(core_counts)), list(map(mean, times)), stats,
+                                slots, c.get("pass_no", 0), c.get("trigger") or {}))
     if len(points) != len(order):
         raise ValueError(f"{directory}: expected {len(order)} cases, found {len(points)}")
     return points
@@ -110,12 +122,14 @@ def detail_sheet(wb, points, ep, transport):
     ws["B4"] = "空白为未测。每卡／每 AIV 发射次数显示实测范围。"
     blocks = defaultdict(dict)
     for p in points:
-        blocks[p.mode, p.batch].setdefault(p.total, {})[p.size] = p
+        blocks[p.mode, p.batch, p.slots].setdefault(p.total, {})[p.size] = p
     locations = {}
     row = 6
-    for (mode, batch), block in sorted(blocks.items()):
+    for mode, batch, slots in sorted(blocks, key=lambda k: (k[0], k[1], -k[2])):
+        block = blocks[mode, batch, slots]
         heading(ws, row, [ROUTES[mode], "分组 32" if mode.endswith("group32") else "不分组",
-                          f"{batch} WQE / 门铃" if batch else "四槽"])
+                          f"{batch} WQE / 门铃" if batch else f"{slots} 槽"],
+                color=SLOT_COLORS.get(slots, SYNC_COLORS.get(mode, "E6EDF1")))
         heading(ws, row+1, ["单卡远端写次数", "每 AIV 发射次数", "BS × TopK"] +
                 [f"{s/1024:g} KiB" for s in sizes])
         row += 2
@@ -129,20 +143,24 @@ def detail_sheet(wb, points, ep, transport):
                 if size in by_size:
                     cell = ws.cell(row, j, by_size[size].stats["mean_card_payload_GBs"])
                     cell.number_format = "0.00"
-                    locations[ep, total, size, mode, batch] = f"='{ws.title}'!{cell.coordinate}"
+                    locations[ep, total, size, mode, batch, slots] = f"'{ws.title}'!{cell.coordinate}"
+                    if slots:
+                        cell.fill = fill(SLOT_COLORS[slots])
             row += 1
-        ws.conditional_formatting.add(f"E{first}:{letter(4+len(sizes))}{row-1}",
-                                      ColorScaleRule(start_type="min", start_color="FFFFFF",
-                                                     end_type="max", end_color="86C3B5"))
+        if not slots:
+            ws.conditional_formatting.add(f"E{first}:{letter(4+len(sizes))}{row-1}",
+                                          ColorScaleRule(start_type="min", start_color="FFFFFF",
+                                                         end_type="max", end_color="86C3B5"))
         row += 1
     ws.cell(row, 2, "逐 case 计时、负载别名与来源")
     heading(ws, row+1, ["模式", "WQE / 门铃", "单次写 B", "BS × TopK", "BS × TopK 别名",
                         "单卡 GB/s", "平均极差 µs", "各轮极差 µs", "运行目录", "URMA SQ 策略"] +
-                        [f"Rank {r} 均时 µs" for r in range(ep)])
+                        ["MTE 槽数", "测试轮次", "触发条件（前项相对参考 %）"] + [f"Rank {r} 均时 µs" for r in range(ep)])
     for i, p in enumerate(points, row+2):
         values = [p.mode, p.batch or None, p.size, p.total, ", ".join(f"{b}×{k}" for b,k in p.aliases),
                   p.stats["mean_card_payload_GBs"], p.stats["mean_range_us"],
-                  ", ".join(f"{v:.3f}" for v in p.stats["round_range_us"]), p.run, p.policy, *p.rank_us]
+                  ", ".join(f"{v:.3f}" for v in p.stats["round_range_us"]), p.run, p.policy,
+                  p.slots or None, p.pass_no or None, p.trigger.get("change_pct"), *p.rank_us]
         for j, v in enumerate(values, 2):
             cell = ws.cell(i, j, v)
             if isinstance(v, float):
@@ -157,20 +175,25 @@ def index_sheet(wb, points, locations):
     seen = set()
     for p in points:
         group = int(p.mode.endswith("group32"))
-        key = (p.ep, p.total, p.size, p.mode, p.batch)
+        key = (p.ep, p.total, p.size, p.mode, p.batch, p.slots)
         if key in seen:
             raise ValueError(f"overlapping test results {key}; select one run for this point")
         seen.add(key)
-        col = 6  # F = MTE, G:J = main rail, K:N = hybrid.
-        if p.mode.startswith("urma"):
+        if p.slots:
+            col = 17 + MTE_SLOTS.index(p.slots)
+        elif p.mode in (RANK_SYNC, HALF_SYNC):
+            col = 15 if p.mode == RANK_SYNC else 16
+        else:
             col = 7 + BATCHES.index(p.batch) + 4*(p.mode == "urma-hybrid")
-        rows[p.run, group, p.ep, p.total, p.size][col] = locations[key]
+        rows[p.run, group, p.ep, p.total, p.size][col] = "=" + locations[key]
     ws = wb.create_sheet("实测索引")
     keys = sorted(rows, key=lambda k: (k[1], k[2], k[3], k[4], k[0]))
     ws.append(["运行目录", "分组标志", "EP", "T", "字节", "MTE",
-               *[f"主链路 {b}" for b in BATCHES], *[f"混合 {b}" for b in BATCHES]])
-    for key in keys:
-        ws.append([*key, *[rows[key].get(j) for j in range(6, 15)]])
+               *[f"主链路 {b}" for b in BATCHES], *[f"混合 {b}" for b in BATCHES],
+               "rank 同步 16", "半区同步 16", "6 槽", "4 槽", "2 槽", "最优实测槽数"])
+    for i, key in enumerate(keys, 2):
+        ws.append([*key, f"=MAX(Q{i}:S{i})", *[rows[key].get(j) for j in range(7, 20)],
+                   f'=IF(F{i}=0,"",IF(Q{i}=F{i},6,IF(R{i}=F{i},4,2)))'])
     ws.sheet_state = "hidden"
     return keys
 
@@ -183,7 +206,16 @@ def comparison(wb, points, keys, grouped):
     page = f"'{ws.title}'!"
     helper = f"'{calc.title}'!"
     src = "'实测索引'!"
-    n = 4 if grouped else 8
+    adaptive_report = any(p.pass_no for p in points)
+    legacy64_batches = {p.batch for p in points if p.ep == 64 and not p.pass_no and p.batch}
+    variants = [("main", b) for b in BATCHES]
+    if grouped:
+        if adaptive_report:
+            variants = [("main", b) for b in BATCHES if b == 16 or b in legacy64_batches]
+            variants.extend([("rank", 16), ("half", 16)])
+    else:
+        variants.extend(("hybrid", b) for b in BATCHES)
+    n = len(variants)
     end = 13+n
     hi = len(keys)+1
     # Select a real load to open on, preferring a matched pair when available.
@@ -221,22 +253,27 @@ def comparison(wb, points, keys, grouped):
         tier = f"({2*int(bool(group)!=grouped)}+IF({src}C{i}={query_ep},0,1))"
         calc.cell(i, 1, f"=ABS({src}E{i}-MIN({size},{top_size}))*1000000000+{tier}*100000000"
                   f"+ABS({src}D{i}-MIN({t},{top_t}))*1024+IF({src}D{i}>{t},128,0)+ABS({src}C{i}-{query_ep})")
-        for j in range(n):
+        for j, (variant, batch) in enumerate(variants):
             # In a multi-node lookup, the small-EP mixed route is the proxy.
-            main = f"{src}{letter(7+j%4)}{i}"
-            hybrid = f"{src}{letter(11+j%4)}{i}"
+            main = f"{src}{letter(7+BATCHES.index(batch))}{i}"
+            hybrid = f"{src}{letter(11+BATCHES.index(batch))}{i}"
             if ep > 8:
-                rate = main if j < 4 else "0"
-            elif grouped or j >= 4:
+                rate = main if variant != "hybrid" else "0"
+            elif grouped or variant == "hybrid":
                 rate = hybrid
             else:
                 rate = f"IF({query_ep}>8,{hybrid},{main})"
             rate_col = letter(2+j)
+            priority = f"A{i}"
+            if variant in ("rank", "half"):
+                special = f"{src}{'O' if variant == 'rank' else 'P'}{i}"
+                rate = f"IF({special}>0,{special},{rate})"
+                priority += f"+IF({special}>0,0,500000000)"
             calc.cell(i, 2+j, "="+rate)
             # Pairs win over single-transport measurements. If there are no pairs,
             # still show the available side without a ranking or filled comparison.
-            calc.cell(i, 2+n+j, f'=IF(AND({src}F{i}>0,{rate_col}{i}>0),A{i},'
-                      f'IF(OR({src}F{i}>0,{rate_col}{i}>0),100000000000000+A{i},""))')
+            calc.cell(i, 2+n+j, f'=IF(AND({src}F{i}>0,{rate_col}{i}>0),{priority},'
+                      f'IF(OR({src}F{i}>0,{rate_col}{i}>0),100000000000000+{priority},""))')
     valid = 'IFERROR(AND(COUNT(B6:E6)=4,MIN(B6:E6)>0,INT(C6)=C6,INT(D6)=D6,INT(E6)=E6,' + \
             'OR(B6=4,B6=8,B6=16,B6=32,B6=64)),FALSE)'
     ws["P6"] = "="+valid
@@ -246,19 +283,25 @@ def comparison(wb, points, keys, grouped):
     for i, key in enumerate(alias_keys, 2):
         calc.cell(i, 22, key)
     ws["Q6"] = f'=COUNTIF({helper}$V$2:$V${len(alias_keys)+1},B6&"/"&C6&"/"&D6)>0'
-    for j in range(n):
+    ws["S9"] = ws["S13"] = "MTE 最佳实测槽数"
+    ws.column_dimensions["S"].width = 22
+    for j, (variant, batch) in enumerate(variants):
         r = 14+j
-        if j >= 4:
+        if variant in ("rank", "half"):
+            route = ROUTES[RANK_SYNC if variant == "rank" else HALF_SYNC]
+        elif variant == "hybrid":
             route = "fullmesh + CLOS6"
         elif grouped:
-            route = "机内 mesh / 机间 CLOS"
+            route = "分组 / 单核排空"
         else:
             route = '=IF($B$6<=8,"纯 fullmesh","机内 mesh / 机间 CLOS")'
         ws.cell(r, 2, route)
-        ws.cell(r, 3, BATCHES[j%4])
+        ws.cell(r, 3, batch)
         c = letter(2+n+j)
         scores = f"{helper}${c}$2:${c}${hi}"
-        eligible = "$P$6" if j<4 else "AND($P$6,$B$6<=8)"
+        eligible = "AND($P$6,$B$6<=8)" if variant == "hybrid" else "$P$6"
+        if adaptive_report and not grouped and batch != 16 and batch not in legacy64_batches:
+            eligible = f"AND({eligible},$B$6<>64)"
         ws[f"Q{r}"] = f'=IF(AND({eligible},COUNT({scores})>0),MIN({scores}),"")'
         ws[f"P{r}"] = f'=IF(COUNT(Q{r})=1,MATCH(Q{r},{scores},0),0)'
         def index(tab, col):
@@ -270,17 +313,22 @@ def comparison(wb, points, keys, grouped):
         for dest, col in (("I","C"),("K","D"),("M","E")):
             ws[f"{dest}{r}"] = f'=IF($P{r}=0,"",{index(src,col)})'
         ws[f"J{r}"] = f'=IF($P{r}=0,"",IF({index(src,"B")}=1,"分组","不分组"))'
+        if variant in ("rank", "half"):
+            real = index(src, "O" if variant == "rank" else "P")
+            ws[f"J{r}"] = f'=IF($P{r}=0,"",IF({real}>0,"{route}",IF({index(src,"B")}=1,"分组","不分组")))'
+        ws[f"S{r}"] = f'=IF(COUNT(D{r})=1,{index(src,"T")},"")'
         ws[f"L{r}"] = f'=IF($P{r}>0,K{r}-$F$6,"")'
-        small_route = '"fullmesh + CLOS6"' if grouped or j>=4 else 'IF($B$6>8,"fullmesh + CLOS6","纯 fullmesh")'
+        small_route = '"fullmesh + CLOS6"' if grouped or variant == "hybrid" else 'IF($B$6>8,"fullmesh + CLOS6","纯 fullmesh")'
         ws[f"N{r}"] = f'=IF($P{r}=0,"",IF(I{r}>8,"机内 mesh / 机间 CLOS",{small_route}))'
-        group_name = "分组" if grouped else "不分组"
+        group_name = route if variant in ("rank","half") else ("分组" if grouped else "不分组")
+        fallback = f'IF(J{r}="分组","未测·单核排空参考","未测·跨分组参考")' if variant in ("rank","half") else '"未测·跨分组参考"'
         ws[f"H{r}"] = (f'=IF(NOT($P$6),"请填写正整数",IF(NOT({eligible}),"不适用",IF(P{r}=0,"无可用实测",'
-                        f'IF(COUNT(D{r}:E{r})<2,"缺少配对实测",IF(J{r}<>"{group_name}","未测·跨分组参考",'
+                        f'IF(COUNT(D{r}:E{r})<2,"缺少配对实测",IF(J{r}<>"{group_name}",{fallback},'
                         f'IF(I{r}<>$B$6,"未测·跨 EP 参考",IF(L{r}<>0,"未测·最近负载",IF(M{r}<>$E$6,'
                         f'"未测·最近包长",IF($Q$6,"实测","未测·同乘积参考")))))))))')
         ws[f"R{r}"] = f'=IF(AND(COUNT(D{r}:E{r})=2,Q{r}=MIN(Q$14:Q${end})),E{r},"")'
     ws["P10"] = f'=IF(COUNT(R14:R{end})=0,0,MATCH(MAX(R14:R{end}),R14:R{end},0))'
-    for c in "BCDEHIJKLMN":
+    for c in "BCDEHIJKLMNS":
         ws[f"{c}10"] = f'=IF($P10=0,"",INDEX({c}14:{c}{end},$P10))'
     ws["B11"] = '=IF(P10=0,"无可用配对；见下方实测列",H10&"。采用 EP"&I10&" / "&J10&" / T="&K10&" / "&M10&" B")'
     for r in [10,*range(14,end+1)]:
@@ -294,6 +342,9 @@ def comparison(wb, points, keys, grouped):
         for c in "GIJKLM":
             ws[f"{c}{r}"].alignment = Alignment(horizontal="center")
     for lo, hi_row in ((10,10),(14,end)):
+        for slots, color in SLOT_COLORS.items():
+            ws.conditional_formatting.add(f"S{lo}:S{hi_row}", FormulaRule(
+                formula=[f'S{lo}={slots}'], fill=fill(color)))
         ws.conditional_formatting.add(f"H{lo}:H{hi_row}", FormulaRule(
             formula=[f'LEFT($H{lo},2)="未测"'], fill=fill("FFF0D1")))
         for c, other in (("D","E"),("E","D")):
@@ -304,6 +355,7 @@ def comparison(wb, points, keys, grouped):
     ws["B24"] = "优先同包长、同 EP 同分组；无配对时先同分组跨 EP，再跨分组。跨范围的数值为参考实测。"
     ws["B25"] = "候选中选取最小 |实测 T − 输入 T|，等距取较小 T，再取最近 EP。T = BS × TopK。门铃门限固定。"
     ws["B26"] = "表内带宽为单卡上行 GB/s。单卡计一次有效发送；红蓝色和排名只比较同一作业中的配对结果。"
+    ws["B27"] = "MTE 取同点实测的最高带宽；槽数在右侧 S 列。紫色 6 槽、绿色 4 槽、橙色 2 槽。"
     for c in "PQR":
         ws.column_dimensions[c].hidden = True
     ws.freeze_panes = "D7"
@@ -347,10 +399,14 @@ def verify_report(ep, grid, skipped, output):
     wb.remove(wb.active)
     ws = sheet(wb, "正确性校验", f"EP{ep} 通信正确性校验", [25,18,18,16,17,30])
     ws["B3"] = "通过项已完成所有 rank 的接收数据与填充区校验。"
-    heading(ws, 5, ["模式", "BS × TopK", "单次发送量（B）", "WQE / commit", "状态", "说明"])
-    for i,(mode,t,size,batch) in enumerate(grid, 6):
-        for j,v in enumerate((mode,t,size,batch,"通过"), 2):
+    heading(ws, 5, ["模式", "BS × TopK", "单次发送量（B）", "WQE / commit", "状态", "说明", "MTE 槽数"])
+    for i,case in enumerate(grid, 6):
+        mode,t,size,batch = case[:4]
+        slots = case[4] if len(case) == 5 else (4 if mode.startswith("mte") else 0)
+        for j,v in enumerate((mode,t,size,batch,"通过",None,slots or None), 2):
             ws.cell(i,j,v)
+        if slots:
+            ws.cell(i,8).fill = fill(SLOT_COLORS[slots])
     for name, reason in skipped.items():
         ws.append([None,name,None,None,None,"跳过",reason["reason"]])
     save(wb, output)

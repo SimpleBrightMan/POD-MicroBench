@@ -35,9 +35,12 @@ class TrafficTests(unittest.TestCase):
     def test_grid(self):
         aliases = [pair for group in loads(16).values() for pair in group]
         self.assertCountEqual(aliases, [(b, k) for b in (*BS, 2048, 4096) for k in TOPK])
-        args = SimpleNamespace(mode=None, total=None, sizes=None, batch=BATCHES, seed=17)
+        args = SimpleNamespace(mode=None, total=None, sizes=None, batch=None, seed=17)
         grids = [cases(args, ep) for ep in EPS]
-        self.assertEqual(list(map(len, grids)), [1287, 1287, 1100, 1100, 2200])
+        self.assertEqual(list(map(len, grids)), [1287, 1287, 1100, 1100, 1320])
+        self.assertEqual({b for m, _, _, b in grids[-1] if m.startswith("urma")}, {16})
+        with self.assertRaises(ValueError):
+            cases(SimpleNamespace(mode=["urma"], total=[1024], sizes=[4096], batch=[32], seed=17), 64)
         for ep, grid in zip(EPS[2:], grids[2:]):
             for mode in modes(ep):
                 self.assertEqual({t for m, t, _, _ in grid if m == mode}, set(loads(ep)))

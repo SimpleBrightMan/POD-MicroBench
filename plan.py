@@ -11,6 +11,9 @@ POD_TOTALS = (8, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 12288, 16384
 TOPK = (6, 8, 12, 16)
 BATCHES = (8, 16, 32, 64)
 CQ_INTERVAL = 8
+RANK_SYNC = "urma-rank-group32"
+HALF_SYNC = "urma-half-group32"
+MTE_SLOTS = (6, 4, 2)
 
 
 def loads(ep):
@@ -35,7 +38,7 @@ def count(ep, total, src, dst):
 def modes(ep):
     if ep in (4, 8):
         return ("mte", "urma-mesh", "urma-hybrid")
-    return ("mte", "mte-group32", "urma", "urma-group32") if ep == 64 else ("mte", "urma")
+    return ("mte", "mte-group32", "urma", "urma-group32", RANK_SYNC, HALF_SYNC) if ep == 64 else ("mte", "urma")
 
 
 RAILS = ("mesh", "clos6", "clos2")
