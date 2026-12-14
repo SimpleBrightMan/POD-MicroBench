@@ -2,6 +2,7 @@
 // Modified by SimpleBrightMan 2026
 // DirectUrmaLane from lueelu/DeepEP f5cb965. See LICENSE.
 #pragma once
+#include "bench.hpp"
 #include "shmem.h"
 #include <c_api/asc_simd.h>
 #include <hcomm/hcomm.h>
@@ -111,9 +112,8 @@ struct DirectUrmaLane {
         }
     }
 
-    __aicore__ inline void WriteWqe(uint64_t dstOffset, uint64_t srcAddr, uint32_t bytes, bool ordered, bool cqe)
+    __aicore__ inline uint64_t NextWriteHeader(bool ordered, bool cqe)
     {
-        if (bytes == 0U) return;
         const uint32_t slotIdx = head & (sqDepth - 1U);
         const uint64_t owner = static_cast<uint64_t>((head & sqDepth) == 0U) << 31;
         uint64_t w0 = kWriteHeaderBase | (ordered ? kFlagOdrSo : kFlagOdrRo) | owner | slotIdx;
@@ -124,16 +124,46 @@ struct DirectUrmaLane {
         } else {
             ++sinceCqe;
         }
-        auto* wqe = reinterpret_cast<__gm__ uint64_t*>(sqVa + static_cast<uint64_t>(slotIdx) * kWqeBytes);
-        asc_store_dev(wqe + 0, w0);
-        asc_store_dev(wqe + 1, tpToken);
-        asc_store_dev(wqe + 2, eid0);
-        asc_store_dev(wqe + 3, eid1);
-        asc_store_dev(wqe + 4, tokenValue);
-        asc_store_dev(wqe + 5, remoteBase + dstOffset);
-        asc_store_dev(wqe + 6, static_cast<uint64_t>(bytes));
-        asc_store_dev(wqe + 7, srcAddr);
         ++head;
+        return w0;
+    }
+
+    __aicore__ inline void PublishSqBatch(AscendC::LocalTensor<uint64_t> entries, uint32_t slot, uint32_t n)
+    {
+        using namespace AscendC;
+        GlobalTensor<uint64_t> sq;
+        sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(sqVa));
+        sq.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        constexpr uint32_t words = kWqeBytes / sizeof(uint64_t);
+        uint32_t first = sqDepth - slot < n ? sqDepth - slot : n;
+        SetFlag<HardEvent::S_MTE3>(0);
+        WaitFlag<HardEvent::S_MTE3>(0);
+        DataCopy(sq[slot * words], entries, first * words);
+        if (first < n) DataCopy(sq, entries[first * words], (n - first) * words);
+        // The SQ bytes must be visible before a scalar doorbell or reuse of UB.
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
+    }
+
+    __aicore__ inline void WriteBatch(uint64_t dstOffset, uint64_t srcAddr, uint32_t bytes, uint32_t n, bool finalBatch)
+    {
+        constexpr uint32_t words = kWqeBytes / sizeof(uint64_t);
+        AscendC::LocalTensor<uint64_t> ub(AscendC::TPosition::VECCALC, 0, kMaxWqesPerDoorbell * words);
+        const uint32_t startSlot = head & (sqDepth - 1U);
+        for (uint32_t j = 0; j < n; ++j) {
+            const bool signal = (j + 1) % 8 == 0 || j + 1 == n;
+            const uint32_t pos = j * words;
+            const uint64_t offset = uint64_t(j) * bytes;
+            ub.SetValue(pos, NextWriteHeader(finalBatch && j + 1 == n, signal));
+            ub.SetValue(pos + 1, tpToken);
+            ub.SetValue(pos + 2, eid0);
+            ub.SetValue(pos + 3, eid1);
+            ub.SetValue(pos + 4, tokenValue);
+            ub.SetValue(pos + 5, remoteBase + dstOffset + offset);
+            ub.SetValue(pos + 6, uint64_t(bytes));
+            ub.SetValue(pos + 7, srcAddr + offset);
+        }
+        PublishSqBatch(ub, startSlot, n);
     }
 
     __aicore__ inline void Commit()

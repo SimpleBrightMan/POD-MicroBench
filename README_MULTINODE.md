@@ -25,6 +25,8 @@
 
 ## 2. 从共享目录启动
 
+首次测试先重新编译原生扩展。当前 URMA 实现将一批 WQE 在 UB 中组好，用 MTE3 发布到 SQ，仅队列本阶段最后一条 WQE 使用 SO，途中仍按原频率请求 CQE。检查性能作业的 `run.json.urma_sq_policy` 为 `ub-batch-tail-so`，分组与不分组对照使用同一份构建。
+
 在节点 0 的**宿主机**打开 Bash，进入所有主机及目标容器都能以相同绝对路径读写的工程根目录，使用带 `urma-group32` 的版本。记录 `git rev-parse HEAD`。每台机器需要兼容的 Ascend950 POD、CANN、torch/torch_npu、PyBind11、带 MegaMoE 的 DeepEP，控制面使用 Gloo，前置 all-reduce 使用 HCCL。主节点需能免密 SSH 到其余节点。
 
 ```bash

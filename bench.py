@@ -188,8 +188,9 @@ def run(args):
     core = require_native("POD-MicroBench")
     import _pod
 
-    if "urma-group32" in selected and not getattr(_pod, "supports_urma_group32", False):
-        raise RuntimeError("urma-group32 needs the updated native kernel; rebuild without --skip-build")
+    sq_policy = getattr(_pod, "urma_sq_policy", None)
+    if any(m.startswith("urma") for m in selected) and sq_policy != "ub-batch-tail-so":
+        raise RuntimeError("URMA needs the UB-batched native kernel; rebuild without --skip-build")
 
     torch.empty(1, device="npu")  # establish the ACL context before opening SHMEM
     physical = _machine.physical_device()
@@ -299,6 +300,7 @@ def run(args):
                         exp_repeats=20, stride=stride, selected=selected, mte_ub_slots=4,
                         pipe_profile=bool(args.pipe_profile),
                         order=grid, skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
+                        urma_sq_policy=sq_policy if True in tables else None,
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
         raw = (directory / "cases.jsonl").open("w", buffering=1)

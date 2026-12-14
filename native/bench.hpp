@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 
+constexpr uint32_t kMaxWqesPerDoorbell = 64;
+
 struct BenchArgs {
     uint64_t window;       // [source (half bytes), receive]
     uint64_t half;

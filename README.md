@@ -90,7 +90,7 @@ torch.npu.synchronize()
 
 轮间及 case 间没有显式 H2D/D2H、barrier、计时 event 或 stream/device 同步。最后一轮结束后，从各 rank 独立的 torch_npu profiler 临时导出目录读取 `kernel_details*.csv` 中 `pod_transfer` 的设备耗时，按本地启动顺序每 20 条取后 10 条，再用 Gloo 收集。同一轮按提交序号匹配，随着整批运行各 rank 的实际开始时间可发生偏移。每个 case 的满批、尾批都在 kernel 内完成；MTE 在返回前排空本核流水，URMA 在返回前 drain 已提交的完成项。
 
-`--verify-only` 在独立运行中给接收区填入哨兵值，每个 case 发送一次，待所有 rank 完成后 D2H 逐字检查有效行、自收槽和填充区。URMA 每 8 条 WQE 及末尾不足 8 条时请求一次有序 CQE，各门限沿用相同策略。建链阶段探测各条 SQ/CQ 的深度，容量不足的门限记录为跳过。
+`--verify-only` 在独立运行中给接收区填入哨兵值，每个 case 发送一次，待所有 rank 完成后 D2H 逐字检查有效行、自收槽和填充区。URMA 在每个 AIV 的 4 KiB UB 中按门铃批次组装 64 B 描述符，MTE3 连续写入 SQ；跨环尾时拆成两次 DataCopy。MTE3 写完成后才敲 SQ doorbell。每 8 条 WQE 及每批尾部请求 CQE，每条队列在本阶段的最后一条 WQE 带 SO，其余带 RO。建链阶段探测各条 SQ/CQ 的深度，容量不足的门限记录为跳过。结果元数据的 `urma_sq_policy` 为 `ub-batch-tail-so`。
 
 默认输出到 rank 0 的 `results/ep*-*/`。
 

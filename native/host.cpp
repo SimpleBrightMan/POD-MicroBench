@@ -161,6 +161,7 @@ static void verify(uintptr_t dst, unsigned rank, size_t stride, size_t bytes, co
 static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t table, uint64_t program,
                     unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma)
 {
+    if (urma && (batch == 0 || batch > kMaxWqesPerDoorbell)) throw std::invalid_argument("invalid WQE batch size");
     BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma};
     pod_launch(reinterpret_cast<aclrtStream>(stream), args);
 }
@@ -168,6 +169,7 @@ static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t tab
 PYBIND11_MODULE(_pod, m)
 {
     m.attr("supports_urma_group32") = true;
+    m.attr("urma_sq_policy") = "ub-batch-tail-so";
     m.def("aic_count", []() {
         auto* p = platform_ascendc::PlatformAscendCManager::GetInstance();
         if (!p || p->GetCoreNumAiv() < 2 * p->GetCoreNumAic())

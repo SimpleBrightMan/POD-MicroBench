@@ -91,11 +91,8 @@ __aicore__ inline void RunUrmaPhase(const BenchArgs& a, __gm__ Span* spans, uint
             if (!left) continue;
             uint32_t n = left < a.batch ? left : a.batch;
             lanes[i].EnsureSpace(n, (n + 7) / 8);
-            for (uint32_t j = 0; j < n; ++j) {
-                uint64_t offset = uint64_t(done[i] + j) * a.bytes;
-                bool signal = (j + 1) % 8 == 0 || j + 1 == n;
-                lanes[i].WriteWqe(dst[i] + offset, src[i] + offset, a.bytes, signal, signal);
-            }
+            uint64_t offset = uint64_t(done[i]) * a.bytes;
+            lanes[i].WriteBatch(dst[i] + offset, src[i] + offset, a.bytes, n, n == left);
             staged[i] = true;
             done[i] += n;
             pending |= done[i] < counts[i];
