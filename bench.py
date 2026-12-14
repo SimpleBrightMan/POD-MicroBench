@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from adaptive import candidates, first_pass, followups
-from plan import BATCHES, CQ_INTERVAL, EPS, HALF_SYNC, MTE_SLOTS, POD_TOTALS, RAILS, RANK_SYNC, SIZES, count, loads, modes, paths, round_stats, schedule
+from plan import BATCHES, CQ_INTERVAL, EPS, HALF_SYNC, MTE_SLOTS, POD_TOTALS, RAILS, RANK_SYNC, SIZES, count, extra_batches, loads, modes, paths, round_stats, schedule
 from topology import read_device, resolve
 
 
@@ -21,7 +21,7 @@ def cases(args, ep):
     if any(m not in modes(ep) for m in selected):
         raise ValueError(f"EP{ep} supports {modes(ep)}")
     aliases = loads(ep)
-    totals = args.total or (POD_TOTALS if ep in (4, 8) else aliases)
+    totals = args.total or (set(POD_TOTALS) | {bs*k for bs,k in extra_batches(ep)} if ep <= 8 else aliases)
     if set(totals) - aliases.keys():
         raise ValueError(f"supported BS × TopK products: {list(aliases)}")
     batches = sorted(set(args.batch or BATCHES))
@@ -37,13 +37,17 @@ def cases(args, ep):
     return grid
 
 
+def channel_index(peer, rail, replica):
+    return (peer * len(RAILS) + rail)*2 + replica
+
+
 def encode(work):
     offsets = [0]
     records = []
     for spans in work:
         offsets.append(offsets[-1] + len(spans))
         for s in spans:
-            records.extend((s.peer, s.first, s.count, s.phase, s.rail))
+            records.extend((s.peer, s.first, s.count, s.phase, channel_index(s.peer, s.rail, s.replica), *s.quotas))
     return offsets + records
 
 
@@ -64,25 +68,50 @@ def gather(value):
     return result
 
 
-def doorbells(work, batch):
+def commit_stats(work, batch):
     hist = {}
+    by_rail = {}
+    full_batches = 0
     if batch:
         for spans in work:
             for s in spans:
-                full, tail = divmod(s.count, batch)
-                if full:
-                    hist[batch] = hist.get(batch, 0) + full
-                if tail:
-                    hist[tail] = hist.get(tail, 0) + 1
-    return hist
+                cycle = s.quotas if s.quotas[0] else (batch,)
+                full, tail = divmod(s.count, sum(cycle))
+                rail_hist = by_rail.setdefault(RAILS[s.rail], {})
+                full_batches += full * len(cycle)
+                for quota in cycle:
+                    if full:
+                        hist[quota] = hist.get(quota, 0) + full
+                        rail_hist[quota] = rail_hist.get(quota, 0) + full
+                    if tail:
+                        n = min(tail, quota)
+                        hist[n] = hist.get(n, 0) + 1
+                        rail_hist[n] = rail_hist.get(n, 0) + 1
+                        full_batches += int(n == quota)
+                        tail -= n
+    return hist, by_rail, full_batches
 
 
-def qualify(grid, capabilities):
+def doorbells(work, batch):
+    return commit_stats(work, batch)[0]
+
+
+def qp_limit(mode, ep, batch):
+    copies = 2 if mode.endswith("-x2") else 1
+    if mode.startswith("urma-hybrid"):
+        rail_max = (2*batch+2)//3 if ep == 4 else (batch+1)//2
+    else:
+        rail_max = batch
+    return (rail_max+copies-1)//copies
+
+
+def qualify(grid, capabilities, ep=None):
     accepted, skipped = [], {}
     for mode, total, size, batch in grid:
         if batch:
             sq, cq = capabilities[mode]
-            if sq < batch + 5 or cq <= (batch + CQ_INTERVAL - 1) // CQ_INTERVAL:
+            per_qp = qp_limit(mode, ep, batch) if ep else batch
+            if sq < per_qp + 5 or cq <= (per_qp + CQ_INTERVAL - 1) // CQ_INTERVAL:
                 skipped[f"{mode}/{batch}"] = dict(min_sq=sq, min_cq=cq, reason="insufficient queue depth")
                 continue
         accepted.append((mode, total, size, batch))
@@ -118,11 +147,15 @@ def connect(native, rank, ep, selected, inventory, device, edges, base, capacity
             per_peer[peer][rail] = link
             advertised[peer, rail] = endpoints[eid].advertise()
     remote = gather(advertised)
-    channels = [0] * (3 * ep)
+    channels = [0] * (2 * len(RAILS) * ep)
     for peer, links in per_peer.items():
         for rail, link in links.items():
             endpoint = endpoints[link["eid"]]
-            channels[3 * peer + RAILS.index(rail)] = endpoint.connect(rank, peer, rail, remote[peer][rank, rail])
+            copies = 2 if any(m.endswith("-x2") and rail in paths(m, rank, peer) for m in selected) else 1
+            link["qps"] = copies
+            for q in range(copies):
+                idx = channel_index(peer, RAILS.index(rail), q)
+                channels[idx] = endpoint.connect(rank, peer, f"{rail}-{q}", remote[peer][rank, rail])
     for endpoint in endpoints.values():
         endpoint.ready(timeout)
     return endpoints, channels, per_peer
@@ -218,8 +251,8 @@ def run(args):
     core = require_native("POD-MicroBench")
     import _pod
 
-    if not hasattr(_pod, "control_bytes"):
-        raise RuntimeError("adaptive slots and barrier ABI require rebuilding the native extension")
+    if getattr(_pod, "peer_round_abi", 0) != 1:
+        raise RuntimeError("per-QP owner and round quotas require rebuilding the native extension")
     sq_policy = getattr(_pod, "urma_sq_policy", None)
     if any(m.startswith("urma") for m in selected) and sq_policy != "ub-batch-tail-so":
         raise RuntimeError("URMA needs the UB-batched native kernel; rebuild without --skip-build")
@@ -278,18 +311,21 @@ def run(args):
     if any(m.startswith("urma") for m in selected):
         endpoints, handles, links = connect(_pod, rank, ep, selected, inventory, device, edges, base, capacity, args.timeout)
         tables[True] = tensor(handles, torch.int64)
-        depths = torch.zeros((3 * ep, 2), device="npu", dtype=torch.int32)
+        depths = torch.zeros((len(handles), 4), device="npu", dtype=torch.int64)
         _pod.probe(stream, tables[True].data_ptr(), depths.data_ptr(), len(handles))
         local_depths = depths.cpu().tolist()
         for mode in selected:
             if not mode.startswith("urma"):
                 continue
-            used = [local_depths[p*3 + RAILS.index(rail)] for p in range(ep) if p != rank
-                    for rail in paths(mode, rank, p)]
-            capabilities[mode] = list(map(min, zip(*used)))
+            used = [local_depths[channel_index(p, RAILS.index(rail), q)] for p in range(ep) if p != rank
+                    for rail in paths(mode, rank, p) for q in range(2 if mode.endswith("-x2") else 1)]
+            sq, cq, sq_va, cq_va = zip(*used)
+            if 0 in sq_va or 0 in cq_va or len(set(sq_va)) != len(used) or len(set(cq_va)) != len(used):
+                raise RuntimeError(f"{mode}: device SQ/CQ ownership is not exclusive")
+            capabilities[mode] = [min(sq), min(cq)]
         all_caps = gather(capabilities)
         capabilities = {m: list(map(min, zip(*(caps[m] for caps in all_caps)))) for m in capabilities}
-    grid, skipped = qualify(grid, capabilities)
+    grid, skipped = qualify(grid, capabilities, ep)
     all_links = gather(links)
     _pod.fill(base, max_span, rank)
     cache = {}
@@ -298,10 +334,10 @@ def run(args):
     launches = {}
     for case in all_cases:
         mode, total, size, batch, slots = case
-        key = mode, total
+        key = mode, total, batch
         urma = mode.startswith("urma")
         if key not in cache:
-            work = schedule(ep, total, rank, cores, mode)
+            work = schedule(ep, total, rank, cores, mode, batch)
             counts, by_path = accounting(work, urma)
             cache[key] = (tensor(encode(work), torch.int32), counts, by_path, work)
         program, counts, _, _ = cache[key]
@@ -353,7 +389,8 @@ def run(args):
                         ub_bytes=ub_bytes, plateau_pct=args.plateau_pct, candidates=all_cases, passes=[],
                         pipe_profile=bool(args.pipe_profile),
                         order=[], skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
-                        urma_sq_policy=sq_policy if True in tables else None,
+                        urma_sq_policy=sq_policy if True in tables else None, peer_round_abi=1,
+                        payload_rails=sorted({rail for links_to_peer in links.values() for rail in links_to_peer}),
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
         raw = (directory / "cases.jsonl").open("w", buffering=1)
@@ -378,23 +415,24 @@ def run(args):
                                    token, exp_input, exp_output, [launches[c] for c in pending], _pod.enqueue)
         for case_key, times in zip(pending, local_times):
             mode, total, size, batch, slots = case_key
-            _, counts, by_path, work = cache[mode, total]
+            _, counts, by_path, work = cache[mode, total, batch]
             # All device work and trace parsing have completed before host aggregation.
+            hist, rail_hist, full_batches = commit_stats(work, batch)
             local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
-                                wqes_per_doorbell=doorbells(work, batch))
+                                wqes_per_doorbell=hist, rail_batches=rail_hist, full_qp_batches=full_batches)
             results = gather(local_result)
             if rank == 0:
                 samples = list(zip(*(r["times_us"] for r in results)))
                 sent = [sum(r["path_bytes"].values()) for r in results]
                 stats = round_stats(samples, sent)
                 rates[case_key] = stats["mean_card_payload_GBs"]
-                case = dict(mode=mode, ep=ep, mte_slots=slots, pass_no=pass_no, trigger=reasons.get(case_key),
+                case = dict(mode=mode, ep=ep, owner_aivs=len(counts), mte_slots=slots, pass_no=pass_no, trigger=reasons.get(case_key),
                             total=total, bytes_per_call=size, doorbell_batch=batch, aliases=loads(ep)[total],
                             ranks=results, **stats)
                 raw.write(json.dumps(case) + "\n")
                 row = dict(mode=mode, ep=ep, mte_slots=slots, pass_no=pass_no, assignments=total, bytes_per_call=size, doorbell_batch=batch,
                            doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
-                           full_batches=sum(r["wqes_per_doorbell"].get(batch, 0) for r in results),
+                           full_batches=sum(r["full_qp_batches"] for r in results),
                            sum_payload_bytes=sum(sent), min_rank_bytes=min(sent), max_rank_bytes=max(sent),
                            **{k:v for k,v in stats.items() if not isinstance(v, list)})
                 if writer is None:
@@ -452,7 +490,7 @@ def main():
         initial = set(first_pass(planned))
         for case in planned:
             mode, total, size, batch, slots = case
-            work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode)
+            work = schedule(ep, total, args.rank, args.aics if args.aics is not None else 32, mode, batch)
             calls, by_path = accounting(work, mode.startswith("urma"))
             phase_calls = [sum(s.count for spans in work for s in spans if s.phase == phase)
                            for phase in range(2 if mode.endswith("-group32") else 1)]

@@ -11,7 +11,7 @@ constexpr uint32_t kControlBytes = (kInboxBaseLine + 32) * kControlLine;
 struct BenchArgs {
     uint64_t window;       // [source (half bytes), receive]
     uint64_t half;
-    uint64_t table;        // MTE peer bases, or Hcomm entities indexed by peer * 3 + rail
+    uint64_t table;        // MTE peer bases, or per-peer/rail/replica Hcomm entities
     uint64_t program;      // core offsets followed by Span records
     uint32_t cores;
     uint32_t rank;
@@ -26,7 +26,7 @@ struct BenchArgs {
 };
 
 struct Span {
-    uint32_t peer, first, count, phase, rail;
+    uint32_t peer, first, count, phase, channel, quotas[3];
 };
 
 extern "C" void pod_launch(void* stream, BenchArgs args);

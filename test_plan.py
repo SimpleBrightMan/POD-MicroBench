@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from bench import accounting, cases, create_window, doorbells, encode, payload_stride, qualify, read_samples, submit_sweep, validate_hosts
-from plan import BATCHES, BS, EPS, POD_TOTALS, RAILS, SIZES, TOPK, count, loads, modes, paths, round_stats, schedule
+from plan import BATCHES, BS, EPS, POD_TOTALS, RAILS, SIZES, TOPK, WRITE_TARGETS, count, extra_batches, loads, modes, paths, round_stats, schedule
 from topology import resolve
 
 
@@ -34,10 +34,10 @@ class TrafficTests(unittest.TestCase):
 
     def test_grid(self):
         aliases = [pair for group in loads(16).values() for pair in group]
-        self.assertCountEqual(aliases, [(b, k) for b in (*BS, 2048, 4096) for k in TOPK])
+        self.assertCountEqual(aliases, {(b, k) for b in (*BS, 2048, 4096) for k in TOPK} | set(extra_batches(16)))
         args = SimpleNamespace(mode=None, total=None, sizes=None, batch=None, seed=17)
         grids = [cases(args, ep) for ep in EPS]
-        self.assertEqual(list(map(len, grids)), [1287, 1287, 1100, 1100, 1320])
+        self.assertEqual(list(map(len, grids)), [4950, 5500, 1485, 1485, 1782])
         self.assertEqual({b for m, _, _, b in grids[-1] if m.startswith("urma")}, {16})
         with self.assertRaises(ValueError):
             cases(SimpleNamespace(mode=["urma"], total=[1024], sizes=[4096], batch=[32], seed=17), 64)
@@ -47,8 +47,11 @@ class TrafficTests(unittest.TestCase):
                 for bs in (2048, 4096):
                     for k in TOPK:
                         self.assertIn((bs, k), loads(ep)[bs*k])
-        for grid in grids[:2]:
-            self.assertEqual({total for _, total, _, _ in grid}, set(POD_TOTALS))
+        for ep, grid in zip(EPS, grids):
+            expected = {bs*k for bs,k in extra_batches(ep)}
+            self.assertTrue(expected.issubset({t for _,t,_,_ in grid}))
+            for target, (bs,k) in zip(WRITE_TARGETS, extra_batches(ep)):
+                self.assertLessEqual(abs(bs*k*(ep-1)/ep-target), 4)
         for grid in grids:
             self.assertEqual(len(set(grid)), len(grid))
             self.assertEqual({size for _, _, size, _ in grid}, set(SIZES))
@@ -71,14 +74,14 @@ class TrafficTests(unittest.TestCase):
                     for total in loads(ep):
                         work = schedule(ep, total, rank, 32, mode)
                         edges = [[] for _ in range(ep)]
-                        owners = [set() for _ in range(ep)]
+                        owners = {}
                         for core, spans in enumerate(work):
                             if urma:
                                 self.assertLessEqual(len(spans), 2 if ep in (4, 8, 64) else 1)
                                 self.assertLessEqual(len({s.peer for s in spans}), 2 if ep == 64 else 1)
                             self.assertEqual([s.phase for s in spans], sorted(s.phase for s in spans))
                             for s in spans:
-                                owners[s.peer].add(core)
+                                owners.setdefault((s.peer,s.rail,s.replica),set()).add(core)
                                 edges[s.peer].append((s.first, s.count))
                                 if mode.endswith("-group32"):
                                     self.assertEqual(s.phase, int(rank // 32 != s.peer // 32))
@@ -89,13 +92,13 @@ class TrafficTests(unittest.TestCase):
                                 self.assertEqual(first, row)
                                 row += n
                             self.assertEqual(row, count(ep, total, rank, p) if p != rank else 0)
-                            if urma:
-                                self.assertLessEqual(len(owners[p]), 1)
+                        if urma:
+                            self.assertTrue(all(len(v)==1 for v in owners.values()))
                         per_core, _ = accounting(work, urma)
                         if not urma:
                             self.assertLessEqual(max(per_core) - min(per_core), 1)
                         packed = encode(work)
-                        self.assertEqual(len(packed), len(work)+1 + packed[len(work)]*5)
+                        self.assertEqual(len(packed), len(work)+1 + packed[len(work)]*8)
 
     def test_reciprocal_rails(self):
         for ep in EPS:
@@ -108,10 +111,8 @@ class TrafficTests(unittest.TestCase):
                         remote = [paths(mode, src, dst)[0] for dst in range(ep) if src//8 != dst//8]
                         self.assertEqual(remote.count("clos6"), 3 * remote.count("clos2"))
         work = schedule(8, 1024, 3, 32, "urma-hybrid")
-        for spans in work:
-            self.assertEqual({RAILS[s.rail]: s.count for s in spans}, dict(mesh=64, clos6=64))
-        for spans in schedule(4, 768, 2, 32, "urma-hybrid"):
-            self.assertEqual({RAILS[s.rail]: s.count for s in spans}, dict(mesh=64, clos6=128))
+        self.assertEqual([w[0].count for w in work], [64,64]*7)
+        self.assertEqual([w[0].count for w in schedule(4,768,2,32,"urma-hybrid")], [64,128]*3)
         work = schedule(64, 1024, 3, 32, "urma")
         self.assertEqual(doorbells(work, 8), {8: 126})
         for batch in (16, 32, 64):
@@ -126,6 +127,28 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(set(skipped), {"urma/64"})
             self.assertEqual(len(accepted), 4)
         self.assertEqual(qualify(grid, {"urma": (69, 9)}), (grid, {}))
+
+    def test_qp_rounds_and_tail_conservation(self):
+        for ep in (4,8):
+            for rank in range(ep):
+                for mode in modes(ep)[1:]:
+                    copies = 2 if mode.endswith("-x2") else 1
+                    rails = paths(mode,rank,rank^1)
+                    for batch in (*BATCHES,600):
+                        n = 6000 if batch==600 else 1003
+                        work = schedule(ep,ep*n,rank,32,mode,batch)
+                        self.assertEqual(len(work),(ep-1)*len(rails)*copies)
+                        lanes = [w[0] for w in work if w[0].peer == rank^1]
+                        remaining = [s.count for s in lanes]
+                        for round_no, start in enumerate(range(0,n,batch)):
+                            actual = [min(left,s.quotas[round_no%3]) for left,s in zip(remaining,lanes)]
+                            self.assertEqual(sum(actual), min(batch,n-start))
+                            remaining = [left-k for left,k in zip(remaining,actual)]
+                            if batch==600 and len(rails)==2:
+                                mesh = 200 if ep==4 else 300
+                                self.assertEqual(actual,[mesh//copies]*copies+[(600-mesh)//copies]*copies)
+                        hist = doorbells(work,batch)
+                        self.assertEqual(sum(k*v for k,v in hist.items()),n*(ep-1))
 
     def test_group32_changes_only_urma_phase(self):
         for rank in range(64):

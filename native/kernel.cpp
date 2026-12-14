@@ -72,25 +72,33 @@ __aicore__ inline void RunUrmaPhase(const BenchArgs& a, __gm__ Span* spans, uint
     uint32_t longest = 0;
     for (uint32_t i = 0; i < size; ++i) {
         uint32_t peer = spans[i].peer, first = spans[i].first;
-        lanes[i].Init(a.table, peer * 3 + spans[i].rail);
+        lanes[i].Init(a.table, spans[i].channel);
         counts[i] = spans[i].count;
         src[i] = a.window + peer * a.stride + first * a.bytes;
         dst[i] = a.half + a.rank * a.stride + first * a.bytes;
         longest = counts[i] > longest ? counts[i] : longest;
-        if (lanes[i].sqDepth < a.batch + 5 || lanes[i].cqDepth <= (a.batch + 7) / 8) {
+        uint32_t maxBatch = a.batch;
+        if (a.halfRanks <= 4) {
+            maxBatch = 0;
+            for (uint32_t k = 0; k < 3; ++k)
+                if (spans[i].quotas[k] > maxBatch) maxBatch = spans[i].quotas[k];
+        }
+        if (!maxBatch || lanes[i].sqDepth < maxBatch + 5 || lanes[i].cqDepth <= (maxBatch + 7) / 8) {
             aclshmemi_kernel_abort("POD bench: queue too shallow\n");
             return;
         }
     }
     uint32_t done[3] = {};
     bool pending = longest > 0;
+    uint32_t round = 0;
     while (pending) {
         pending = false;
         bool staged[3] = {};
         for (uint32_t i = 0; i < size; ++i) {
             uint32_t left = counts[i] - done[i];
             if (!left) continue;
-            uint32_t n = left < a.batch ? left : a.batch;
+            uint32_t limit = a.halfRanks <= 4 ? spans[i].quotas[round] : a.batch;
+            uint32_t n = left < limit ? left : limit;
             lanes[i].EnsureSpace(n, (n + 7) / 8);
             uint64_t offset = uint64_t(done[i]) * a.bytes;
             lanes[i].WriteBatch(dst[i] + offset, src[i] + offset, a.bytes, n, n == left);
@@ -102,6 +110,7 @@ __aicore__ inline void RunUrmaPhase(const BenchArgs& a, __gm__ Span* spans, uint
         // rail should not serialize short transfers on a hybrid EP8 edge.
         for (uint32_t i = 0; i < size; ++i)
             if (staged[i]) lanes[i].Commit();
+        round = round == 2 ? 0 : round + 1;
     }
     for (uint32_t i = 0; i < size; ++i) lanes[i].Drain();
 }
@@ -197,13 +206,15 @@ __mix__(1, 2) __global__ __aicore__ void pod_depths(uint64_t table, uint64_t dep
     if constexpr (g_coreType == AIV) {
         if (AscendC::GetSubBlockIdx() != 1) return;
         auto* handles = reinterpret_cast<__gm__ uint64_t*>(table);
-        auto* out = reinterpret_cast<__gm__ uint32_t*>(depths);
+        auto* out = reinterpret_cast<__gm__ uint64_t*>(depths);
         for (uint32_t i = 0; i < slots; ++i) {
             if (!asc_load_dev(handles + i)) continue;
             DirectUrmaLane lane;
             lane.Init(table, i);
-            asc_store_dev(out + 2*i, lane.sqDepth);
-            asc_store_dev(out + 2*i + 1, lane.cqDepth);
+            asc_store_dev(out + 4*i, uint64_t(lane.sqDepth));
+            asc_store_dev(out + 4*i + 1, uint64_t(lane.cqDepth));
+            asc_store_dev(out + 4*i + 2, lane.sqVa);
+            asc_store_dev(out + 4*i + 3, lane.cqVa);
         }
         asc_sync_data_barrier(DSB_DDR);
     }

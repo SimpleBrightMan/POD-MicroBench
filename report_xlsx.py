@@ -1,7 +1,7 @@
 """Export POD-MicroBench runs to an interactive Excel report (no NPU imports)."""
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -22,7 +22,10 @@ SYNC_COLORS = {"urma": "E1E9EF", "urma-group32": "B7D9F3", RANK_SYNC: "D6D2F4", 
 ROUTES = {"mte": "MTE", "mte-group32": "MTE 分组",
           RANK_SYNC: "分组 / 单 rank 软同步", HALF_SYNC: "分组 / 半区 32 rank 同步",
           "urma": "机内 mesh / 机间 CLOS", "urma-group32": "机内 mesh / 机间 CLOS",
-          "urma-mesh": "纯 fullmesh", "urma-hybrid": "fullmesh + CLOS6"}
+          "urma-mesh": "纯 fullmesh", "urma-clos6": "纯 CLOS6", "urma-hybrid": "fullmesh + CLOS6",
+          "urma-mesh-x2": "纯 fullmesh ×2 核", "urma-clos6-x2": "纯 CLOS6 ×2 核",
+          "urma-hybrid-x2": "fullmesh + CLOS6 ×2 核"}
+EXTRA_ROUTES = ("urma-clos6", "urma-mesh-x2", "urma-clos6-x2", "urma-hybrid-x2")
 
 
 @dataclass
@@ -42,6 +45,10 @@ class Point:
     slots: int
     pass_no: int
     trigger: dict
+    fabric: str
+    owners: int
+    rail_batches: str
+    version: int
 
 
 def read_run(directory):
@@ -77,10 +84,16 @@ def read_run(directory):
                 sent.append(payload)
                 times.append(ts)
             stats = round_stats(list(zip(*times)), sent)
+            hist = defaultdict(Counter)
+            for rank in c["ranks"]:
+                for rail, counts in rank.get("rail_batches", {}).items():
+                    hist[rail].update(counts)
             points.append(Point(str(directory), meta.get("urma_sq_policy") or "未记录",
                                 ep, mode, t, size, batch, c["aliases"], calls,
                                 (min(core_counts), max(core_counts)), list(map(mean, times)), stats,
-                                slots, c.get("pass_no", 0), c.get("trigger") or {}))
+                                slots, c.get("pass_no", 0), c.get("trigger") or {},
+                                "+".join(meta.get("payload_rails", [])), len(c["ranks"][0]["core_calls"]),
+                                json.dumps(hist) if hist else "", meta.get("peer_round_abi", 0)))
     if len(points) != len(order):
         raise ValueError(f"{directory}: expected {len(order)} cases, found {len(points)}")
     return points
@@ -122,13 +135,15 @@ def detail_sheet(wb, points, ep, transport):
     ws["B4"] = "空白为未测。每卡／每 AIV 发射次数显示实测范围。"
     blocks = defaultdict(dict)
     for p in points:
-        blocks[p.mode, p.batch, p.slots].setdefault(p.total, {})[p.size] = p
+        blocks[p.mode, p.batch, p.slots, p.run].setdefault(p.total, {})[p.size] = p
     locations = {}
     row = 6
-    for mode, batch, slots in sorted(blocks, key=lambda k: (k[0], k[1], -k[2])):
-        block = blocks[mode, batch, slots]
+    for mode, batch, slots, run in sorted(blocks, key=lambda k: (k[0], k[1], -k[2], k[3])):
+        block = blocks[mode, batch, slots, run]
+        sample = next(iter(next(iter(block.values())).values()))
         heading(ws, row, [ROUTES[mode], "分组 32" if mode.endswith("group32") else "不分组",
-                          f"{batch} WQE / 门铃" if batch else f"{slots} 槽"],
+                          f"每 peer 每轮 {batch}" if batch else f"{slots} 槽",
+                          f"{sample.owners} 通信 AIV", sample.fabric],
                 color=SLOT_COLORS.get(slots, SYNC_COLORS.get(mode, "E6EDF1")))
         heading(ws, row+1, ["单卡远端写次数", "每 AIV 发射次数", "BS × TopK"] +
                 [f"{s/1024:g} KiB" for s in sizes])
@@ -143,7 +158,7 @@ def detail_sheet(wb, points, ep, transport):
                 if size in by_size:
                     cell = ws.cell(row, j, by_size[size].stats["mean_card_payload_GBs"])
                     cell.number_format = "0.00"
-                    locations[ep, total, size, mode, batch, slots] = f"'{ws.title}'!{cell.coordinate}"
+                    locations[run, ep, total, size, mode, batch, slots] = f"'{ws.title}'!{cell.coordinate}"
                     if slots:
                         cell.fill = fill(SLOT_COLORS[slots])
             row += 1
@@ -155,12 +170,13 @@ def detail_sheet(wb, points, ep, transport):
     ws.cell(row, 2, "逐 case 计时、负载别名与来源")
     heading(ws, row+1, ["模式", "WQE / 门铃", "单次写 B", "BS × TopK", "BS × TopK 别名",
                         "单卡 GB/s", "平均极差 µs", "各轮极差 µs", "运行目录", "URMA SQ 策略"] +
-                        ["MTE 槽数", "测试轮次", "触发条件（前项相对参考 %）"] + [f"Rank {r} 均时 µs" for r in range(ep)])
+                        ["MTE 槽数", "测试轮次", "触发条件（前项相对参考 %）", "通信 AIV",
+                         "各路径每门铃 WQE 数:频次（所有 rank）"] + [f"Rank {r} 均时 µs" for r in range(ep)])
     for i, p in enumerate(points, row+2):
         values = [p.mode, p.batch or None, p.size, p.total, ", ".join(f"{b}×{k}" for b,k in p.aliases),
                   p.stats["mean_card_payload_GBs"], p.stats["mean_range_us"],
                   ", ".join(f"{v:.3f}" for v in p.stats["round_range_us"]), p.run, p.policy,
-                  p.slots or None, p.pass_no or None, p.trigger.get("change_pct"), *p.rank_us]
+                  p.slots or None, p.pass_no or None, p.trigger.get("change_pct"), p.owners, p.rail_batches, *p.rank_us]
         for j, v in enumerate(values, 2):
             cell = ws.cell(i, j, v)
             if isinstance(v, float):
@@ -176,24 +192,29 @@ def index_sheet(wb, points, locations):
     for p in points:
         group = int(p.mode.endswith("group32"))
         key = (p.ep, p.total, p.size, p.mode, p.batch, p.slots)
-        if key in seen:
+        identity = (key, p.fabric if p.slots else "")
+        if identity in seen:
             raise ValueError(f"overlapping test results {key}; select one run for this point")
-        seen.add(key)
+        seen.add(identity)
         if p.slots:
             col = 17 + MTE_SLOTS.index(p.slots)
         elif p.mode in (RANK_SYNC, HALF_SYNC):
             col = 15 if p.mode == RANK_SYNC else 16
+        elif p.mode in EXTRA_ROUTES:
+            col = 21 + 4*EXTRA_ROUTES.index(p.mode) + BATCHES.index(p.batch)
         else:
             col = 7 + BATCHES.index(p.batch) + 4*(p.mode == "urma-hybrid")
-        rows[p.run, group, p.ep, p.total, p.size][col] = "=" + locations[key]
+        rows[p.run, group, p.ep, p.total, p.size][col] = "=" + locations[(p.run, *key)]
     ws = wb.create_sheet("实测索引")
     keys = sorted(rows, key=lambda k: (k[1], k[2], k[3], k[4], k[0]))
     ws.append(["运行目录", "分组标志", "EP", "T", "字节", "MTE",
                *[f"主链路 {b}" for b in BATCHES], *[f"混合 {b}" for b in BATCHES],
-               "rank 同步 16", "半区同步 16", "6 槽", "4 槽", "2 槽", "最优实测槽数"])
+               "rank 同步 16", "半区同步 16", "6 槽", "4 槽", "2 槽", "最优实测槽数",
+               *[f"{m} / {b}" for m in EXTRA_ROUTES for b in BATCHES]])
     for i, key in enumerate(keys, 2):
         ws.append([*key, f"=MAX(Q{i}:S{i})", *[rows[key].get(j) for j in range(7, 20)],
-                   f'=IF(F{i}=0,"",IF(Q{i}=F{i},6,IF(R{i}=F{i},4,2)))'])
+                   f'=IF(F{i}=0,"",IF(Q{i}=F{i},6,IF(R{i}=F{i},4,2)))',
+                   *[rows[key].get(j) for j in range(21,37)]])
     ws.sheet_state = "hidden"
     return keys
 
@@ -215,6 +236,7 @@ def comparison(wb, points, keys, grouped):
             variants.extend([("rank", 16), ("half", 16)])
     else:
         variants.extend(("hybrid", b) for b in BATCHES)
+        variants.extend((m,b) for m in EXTRA_ROUTES if any(p.mode == m for p in points) for b in BATCHES)
     n = len(variants)
     end = 13+n
     hi = len(keys)+1
@@ -239,7 +261,7 @@ def comparison(wb, points, keys, grouped):
     ws["G6"] = '=IF($P$6,IF(MOD(F6,B6)=0,F6*(B6-1)/B6,INT(F6*(B6-1)/B6)&"–"&ROUNDUP(F6*(B6-1)/B6,0)),"")'
     ws["H6"] = f'=COUNTIF(H14:H{end},"实测")&" / "&COUNTIF(H14:H{end},"未测*")'
     ws["B8"] = "当前最匹配场景的最快 URMA"
-    cols = ["URMA 链路", "WQE / commit", "MTE（GB/s）", "URMA（GB/s）", "URMA / MTE", "较快方",
+    cols = ["URMA 链路 / 核分工", "每 peer 每轮 WQE", "MTE（GB/s）", "URMA（GB/s）", "URMA / MTE", "较快方",
             "测量状态", "来源 EP", "来源分组", "实测 BS × TopK", "负载差 ΔT", "实测字节", "实测 URMA 链路",
             "URMA − MTE（GB/s）"]
     heading(ws, 9, cols)
@@ -264,6 +286,8 @@ def comparison(wb, points, keys, grouped):
             else:
                 rate = f"IF({query_ep}>8,{hybrid},{main})"
             rate_col = letter(2+j)
+            if variant in EXTRA_ROUTES:
+                rate = f"{src}{letter(21+4*EXTRA_ROUTES.index(variant)+BATCHES.index(batch))}{i}"
             priority = f"A{i}"
             if variant in ("rank", "half"):
                 special = f"{src}{'O' if variant == 'rank' else 'P'}{i}"
@@ -281,14 +305,16 @@ def comparison(wb, points, keys, grouped):
     # combination and a known product can still be a useful reference.
     alias_keys = sorted({f"{p.ep}/{bs}/{k}" for p in points for bs,k in p.aliases})
     for i, key in enumerate(alias_keys, 2):
-        calc.cell(i, 22, key)
-    ws["Q6"] = f'=COUNTIF({helper}$V$2:$V${len(alias_keys)+1},B6&"/"&C6&"/"&D6)>0'
+        calc.cell(i, 56, key)
+    ws["Q6"] = f'=COUNTIF({helper}$BD$2:$BD${len(alias_keys)+1},B6&"/"&C6&"/"&D6)>0'
     ws["S9"] = ws["S13"] = "MTE 最佳实测槽数"
     ws.column_dimensions["S"].width = 22
     for j, (variant, batch) in enumerate(variants):
         r = 14+j
         if variant in ("rank", "half"):
             route = ROUTES[RANK_SYNC if variant == "rank" else HALF_SYNC]
+        elif variant in EXTRA_ROUTES:
+            route = ROUTES[variant]
         elif variant == "hybrid":
             route = "fullmesh + CLOS6"
         elif grouped:
@@ -299,7 +325,7 @@ def comparison(wb, points, keys, grouped):
         ws.cell(r, 3, batch)
         c = letter(2+n+j)
         scores = f"{helper}${c}$2:${c}${hi}"
-        eligible = "AND($P$6,$B$6<=8)" if variant == "hybrid" else "$P$6"
+        eligible = "AND($P$6,$B$6<=8)" if variant == "hybrid" or variant in EXTRA_ROUTES else "$P$6"
         if adaptive_report and not grouped and batch != 16 and batch not in legacy64_batches:
             eligible = f"AND({eligible},$B$6<>64)"
         ws[f"Q{r}"] = f'=IF(AND({eligible},COUNT({scores})>0),MIN({scores}),"")'
@@ -319,6 +345,8 @@ def comparison(wb, points, keys, grouped):
         ws[f"S{r}"] = f'=IF(COUNT(D{r})=1,{index(src,"T")},"")'
         ws[f"L{r}"] = f'=IF($P{r}>0,K{r}-$F$6,"")'
         small_route = '"fullmesh + CLOS6"' if grouped or variant == "hybrid" else 'IF($B$6>8,"fullmesh + CLOS6","纯 fullmesh")'
+        if variant in EXTRA_ROUTES:
+            small_route = f'"{ROUTES[variant]}"'
         ws[f"N{r}"] = f'=IF($P{r}=0,"",IF(I{r}>8,"机内 mesh / 机间 CLOS",{small_route}))'
         group_name = route if variant in ("rank","half") else ("分组" if grouped else "不分组")
         fallback = f'IF(J{r}="分组","未测·单核排空参考","未测·跨分组参考")' if variant in ("rank","half") else '"未测·跨分组参考"'
@@ -352,10 +380,11 @@ def comparison(wb, points, keys, grouped):
                 ws.conditional_formatting.add(f"{c}{lo}:{c}{hi_row}", FormulaRule(
                     formula=[f'IF(COUNT($D{lo}:$E{lo})=2,ROUND(${c}{lo},2){op}ROUND(${other}{lo},2),FALSE)'],
                     fill=fill(color)))
-    ws["B24"] = "优先同包长、同 EP 同分组；无配对时先同分组跨 EP，再跨分组。跨范围的数值为参考实测。"
-    ws["B25"] = "候选中选取最小 |实测 T − 输入 T|，等距取较小 T，再取最近 EP。T = BS × TopK。门铃门限固定。"
-    ws["B26"] = "表内带宽为单卡上行 GB/s。单卡计一次有效发送；红蓝色和排名只比较同一作业中的配对结果。"
-    ws["B27"] = "MTE 取同点实测的最高带宽；槽数在右侧 S 列。紫色 6 槽、绿色 4 槽、橙色 2 槽。"
+    foot = max(24,end+3)
+    ws[f"B{foot}"] = "优先同包长、同 EP 同分组；无配对时先同分组跨 EP，再跨分组。跨范围的数值为参考实测。"
+    ws[f"B{foot+1}"] = "同范围按 |实测 T − 输入 T| 取最近值；名义门限按 peer。双核均摊门限，混合按路径权重分配。"
+    ws[f"B{foot+2}"] = "每行 MTE 来自同一作业。不同链路单独建链测试时，MTE 实测基线也可能不同。"
+    ws[f"B{foot+3}"] = "MTE 取同点实测的最高带宽；槽数在右侧 S 列。紫色 6 槽、绿色 4 槽、橙色 2 槽。"
     for c in "PQR":
         ws.column_dimensions[c].hidden = True
     ws.freeze_panes = "D7"
@@ -377,6 +406,8 @@ def export_runs(directories, output):
     points = [p for d in directories for p in read_run(Path(d))]
     if not points:
         raise ValueError("no measured cases")
+    if len({p.version for p in points}) != 1:
+        raise ValueError("discard older results: peer-round ABI differs between runs")
     wb = Workbook()
     wb.remove(wb.active)
     locations = {}

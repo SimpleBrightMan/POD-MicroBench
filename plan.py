@@ -14,6 +14,13 @@ CQ_INTERVAL = 8
 RANK_SYNC = "urma-rank-group32"
 HALF_SYNC = "urma-half-group32"
 MTE_SLOTS = (6, 4, 2)
+WRITE_TARGETS = (1024, 2048, 4096, 6144, 8192, 10240, 12288)
+LOCAL_URMA = ("urma-mesh", "urma-clos6", "urma-hybrid")
+
+
+def extra_batches(ep):
+    # TopK=8. Round BS so mean off-card writes (T*(EP-1)/EP) approach the target.
+    return [(round(n*ep / (8*(ep-1))), 8) for n in WRITE_TARGETS]
 
 
 def loads(ep):
@@ -21,6 +28,9 @@ def loads(ep):
     for bs in BS + (LARGE_BS if ep in (4, 8) else MULTINODE_LARGE_BS):
         for k in TOPK:
             products[bs * k].append((bs, k))
+    for bs, k in extra_batches(ep):
+        if (bs, k) not in products[bs*k]:
+            products[bs*k].append((bs, k))
     return dict(sorted(products.items()))
 
 
@@ -37,7 +47,7 @@ def count(ep, total, src, dst):
 
 def modes(ep):
     if ep in (4, 8):
-        return ("mte", "urma-mesh", "urma-hybrid")
+        return ("mte", *LOCAL_URMA, *(m+"-x2" for m in LOCAL_URMA))
     return ("mte", "mte-group32", "urma", "urma-group32", RANK_SYNC, HALF_SYNC) if ep == 64 else ("mte", "urma")
 
 
@@ -45,9 +55,12 @@ RAILS = ("mesh", "clos6", "clos2")
 
 
 def paths(mode, src, dst):
+    mode = mode.removesuffix("-x2")
     delta = src ^ dst
     if mode.startswith("mte"):
         return ("auto",)
+    if mode == "urma-clos6":
+        return ("clos6",)
     if mode == "urma-mesh" or (delta < 8 and mode != "urma-hybrid"):
         return ("mesh",)
     if mode == "urma-hybrid":
@@ -70,14 +83,19 @@ class Span:
     count: int
     phase: int
     rail: int = 0
+    replica: int = 0
+    quotas: tuple = (0, 0, 0)
 
 
-def schedule(ep, total, rank, cores, mode):
+def schedule(ep, total, rank, cores, mode, batch=16):
     """Return contiguous row spans per core. The kernel consumes them in order."""
     if mode not in modes(ep) or total <= 0 or not 0 <= rank < ep or cores <= 0:
         raise ValueError("invalid mode, load, rank or AIC count")
     urma = mode.startswith("urma")
     lanes = ep // 2 if ep == 64 else ep - 1
+    replicas = 2 if mode.endswith("-x2") else 1
+    if urma and ep <= 8:
+        lanes *= len(paths(mode, rank, rank ^ 1)) * replicas
     if urma and cores < lanes:
         raise ValueError(f"EP{ep} URMA needs {lanes} physical AICs, available {cores}")
     work = [[] for _ in range(lanes if urma else cores)]
@@ -90,12 +108,24 @@ def schedule(ep, total, rank, cores, mode):
         phase = int(mode.endswith("-group32") and delta >= 32)
         if urma:
             rails = paths(mode, rank, peer)
-            sizes = split_hybrid(n, ep, rank, peer) if mode == "urma-hybrid" else [n]
+            if ep > 8:
+                if n:
+                    work[(delta-1) % lanes].append(Span(peer, 0, n, phase, RAILS.index(rails[0])))
+                continue
+            def prefix(rows, rail_index, replica):
+                part = split_hybrid(rows, ep, rank, peer)[rail_index] if len(rails) == 2 else rows
+                return (part + replicas-1-replica) // replicas
             first = 0
-            for rail, size in zip(rails, sizes):
-                if size:
-                    work[(delta - 1) % lanes].append(Span(peer, first, size, phase, RAILS.index(rail)))
-                first += size
+            for ri, rail in enumerate(rails):
+                for q in range(replicas):
+                    size = prefix(n, ri, q)
+                    # With an even logical batch, a 1:2 split (also with x2 QPs)
+                    # repeats after at most three rounds. The last round is clipped.
+                    quotas = tuple(prefix((j+1)*batch, ri, q)-prefix(j*batch, ri, q) for j in range(3))
+                    owner = ((delta-1)*len(rails) + ri)*replicas + q
+                    if size:
+                        work[owner].append(Span(peer, first, size, phase, RAILS.index(rail), q, quotas))
+                    first += size
             continue
         q, rem = divmod(n, cores)
         first = 0

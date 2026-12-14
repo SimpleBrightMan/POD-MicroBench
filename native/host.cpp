@@ -174,6 +174,7 @@ static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t tab
 
 PYBIND11_MODULE(_pod, m)
 {
+    m.attr("peer_round_abi") = 1;
     m.attr("supports_urma_group32") = true;
     m.attr("control_bytes") = kControlBytes;
     m.def("ub_bytes", []() {

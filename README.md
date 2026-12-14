@@ -13,20 +13,21 @@ Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从�
 | URMA 每次 doorbell 的 WQE 上限 | EP64 固定 16，其他 EP 扫 8、16、32、64，末批按实际条数提交 |
 | 每个 case | 连续提交 20 次通信 kernel，前 10 次预热，后 10 次用于统计 |
 
-EP4/8 默认每 rank 的 BS × TopK 选取 8、256、512、768、1024、1536、2048、3072、4096、8192、12288、16384、32768。多机覆盖 20 个不同乘积，保留同一乘积对应的全部 BS/TopK 别名。一个性能作业内，每个 EP 一次建链。队列深度允许时，EP4/8/16/32/64 的首轮分别有 1287、1287、1100、1100、880 个 case。后续只提交达到复测条件的变体。
+保留原负载及 BS/TopK 别名，并按单卡实际出卡写次数在 1k、2k、4k、6k、8k、10k、12k 附近补点（k=1024，取 TopK8 下最近的整数 BS）。EP4/8 分别有 18/20 个 T，多机各 27 个。EP4/8 的三种物理链路独立启动，在各自作业中同时测 MTE、基础及双倍 URMA owner，MTE 复测仍按 6/4/2 自适应。
 
 | 模式 | 建链与核分工 |
 | --- | --- |
 | `mte` | SHMEM 自动选择机内 fullmesh、机间 CLOS。每核按本次包长分配 6/4/2 个 UB 槽，跨 peer 轮转，复用单槽前等待对应 MTE3 完成。每个核的写次数相差至多 1。 |
 | `mte-group32`（仅 EP64） | 与 `mte` 使用相同的核分工和链路。每核先处理同一 32-rank 组的 peer，排空自己的 MTE 流水，再处理跨组 peer。组内含跨机器通信，物理路径仍由 SHMEM 选择。 |
-| `urma-mesh`（EP4/8） | 每个远端 peer 有一个 AIV owner 和一条 fullmesh QP。 |
-| `urma-hybrid`（EP4/8） | 同一 peer 建 fullmesh 与 6 口 CLOS 两条通道，同一 AIV 准备两条 SQ，再敲对应门铃。mesh:CLOS 按 EP4 的 1:2、EP8 的 1:1 分配，尾数向整数写单元取整。所有 peer 共享 6 口 EID，端口的物理调度由硬件完成。 |
+| `urma-mesh` / `urma-mesh-x2`（EP4/8） | 仅为 URMA 建 fullmesh 通道。每 peer 一或两条独立 QP，对应一或两个 AIV；双核每个 SQ 的门铃粒度减半。 |
+| `urma-clos6` / `urma-clos6-x2`（EP4/8） | 纯 6-port CLOS，单独建链；核数、QP 数与纯 mesh 相同。 |
+| `urma-hybrid` / `urma-hybrid-x2`（EP4/8） | 每个 peer 基础 2 个 owner（mesh、CLOS6 各一），双倍 4 个 owner（每路径两个）。EP4 的 mesh:CLOS6 写次数约 1:2，EP8 为 1:1。 |
 | `urma`（EP16/32/64） | 机内逐 peer 匹配直接 mesh 边。机间按 rootinfo 中声明的 6 口和 2 口 EID 选择两组 CLOS 端点。每个远端八卡节点分配 6/2 个 peer，双端映射一致。EP64 每 rank 对机外 56 个 peer 的分配为 42/14。 |
 | `urma-rank-group32`（仅 EP64） | 本核排空同组 CQ 后，32 个 AIV 在本 rank 做 atomicAdd 软同步，轮询间隔 64 SystemCycle。 |
 | `urma-half-group32`（仅 EP64） | 本 rank 的 AIV 到齐后，各半区内的 32 个 rank 通过 MTE 交换本轮 epoch；收齐才放行跨组写。 |
 | `urma-group32`（仅 EP64） | 复用 `urma` 的 owner、通道、字节量和门铃策略。每个 AIV 先提交本 32-rank 组的写，等待对应完成项，再向另一组提交。 |
 
-设备 kernel 使用 `__mix__(1, 2)`，只有 subblock 1 通信。URMA 在 EP8/16/32 分别使用 7/15/31 个 AIC，在 EP64 使用 32 个 AIC（31 核各处理两个 peer，一核处理一个）。程序在建链前查询可用物理核数。比如只有 28 个 AIC 时，EP32 和 EP64 的指定 URMA 分工无法成立；这时可用 `--mode mte` 单测 MTE，EP64 可再加 `mte-group32`。MTE 默认用全部 AIC。对比相同核预算时可通过 `--aics` 指定，例如 EP8 取 7。
+设备 kernel 使用 `__mix__(1, 2)`，只有 subblock 1 通信。单机纯路径基础/双倍在 EP4 为 3/6 核，在 EP8 为 7/14 核；混合在 EP4 为 6/12 核，在 EP8 为 14/28 核。URMA 在 EP16/32 分别使用 15/31 个 AIC，在 EP64 使用 32 个 AIC（31 核各处理两个 peer，一核处理一个）。程序在建链前查询可用物理核数。比如只有 28 个 AIC 时，EP32 和 EP64 的指定 URMA 分工无法成立；这时可用 `--mode mte` 单测 MTE，EP64 可再加 `mte-group32`。MTE 默认用全部 AIC。对比相同核预算时可通过 `--aics` 指定，例如 EP8 取 7。
 
 MTE 默认从每个包长能容纳的最大深度开始。包长或发射次数增加后，带宽相对同轴较小点的最佳值提升不超过 3%，才降一档复测；四槽相对六槽仍未明显变好时再测两槽。`--plateau-pct` 可调阈值，`--mte-slots` 可固定深度。Excel 用紫色标六槽、绿色标四槽、橙色标两槽，交互表选择同一 case 的最佳实测 MTE 槽位。
 
@@ -67,6 +68,12 @@ export HCCL_OP_EXPANSION_MODE=AIV
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096 --verify-only
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
 ```
+
+### 单机正式测试
+
+重新构建后在同一 shell 运行 `bash run_single_node.sh`（可用 `PYTHON` 指定解释器，`POD_EP4_DEVICES` 指定 EP4 的四张卡）。先按上文设置 SHMEM / HCCL 环境。脚本对 EP4/8 的纯 mesh、纯 CLOS6 和混合分别建链，各作业带自己的 MTE 基线，先做尾批、大负载校验，再测全部 case。脚本最后生成 `EP4-EP8.xlsx`；作业日志和源记录都在打印的同一个 suite 目录中。
+
+批量参数 8/16/32/64 表示一个 peer 在一个逻辑轮中的总 WQE 数。单 QP 承担整批；同路径双 QP 均摊。混合先按路径分，再按该路径 QP 数均分，整数余数跨轮轮转，尾批按实际数据截断。各 AIV 独立写自己的 SQ 并敲一次门铃，逻辑轮之间没有跨核屏障。例：EP4 每轮 600 份时基础混合每个 mesh/CLOS 核各发 200/400，双倍后为 100/100/200/200；EP8 对应 300/300 与 150/150/150/150。600 用于解释比例，正式测试保持上面的四档。实际每路径 WQE/门铃直方图在 `cases.jsonl.ranks[].rail_batches`，Excel 明细列出所有 rank 汇总。建链后检查各 owner 的设备 SQ 和 CQ 地址独立。
 
 ### 多机测试
 
@@ -120,7 +127,7 @@ torch.npu.synchronize()
 python report_xlsx.py "$EP4_RUN" "$EP8_RUN" -o results/EP4-EP8.xlsx
 ```
 
-每个变量指向含 `run.json` 和 `cases.jsonl` 的具体性能结果目录。导出校验 case 顺序、rank 数、采样轮数和有效字节。合并时遇到相同 EP、模式、乘积、载荷和门限的重复记录会报错，需从重复实验中选定一份。单卡带宽从各 rank 的原始耗时复算，支持早期缺少 `mean_card_payload_GBs` 字段的结果。
+每个变量指向含 `run.json` 和 `cases.jsonl` 的具体性能结果目录。导出校验 case 顺序、rank 数、采样轮数和有效字节。合并时遇到相同 EP、模式、乘积、载荷和门限的重复记录会报错（不同链路作业各自配套的 MTE 基线分开保留），需从重复实验中选定一份。单卡带宽从各 rank 的原始耗时复算，支持早期缺少 `mean_card_payload_GBs` 字段的结果。
 
 ## 这组实验能回答什么
 
