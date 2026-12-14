@@ -14,7 +14,7 @@ for ep in 4 8; do
             npu-smi info > "$dst/devices.txt"
             runner=("$python" -m torch.distributed.run --standalone --nproc-per-node="$ep" bench.py
                     --ep "$ep" --output "$dst" --mode mte "urma-$fabric" "urma-$fabric-x2")
-            "${runner[@]}" --verify-only --total 8 32768 --bytes 3584 --batch 8 64 > "$dst/verify.log" 2>&1 || exit $?
+            "${runner[@]}" --verify-only --total 8 65536 --bytes 3584 12288 --batch 8 64 > "$dst/verify.log" 2>&1 || exit $?
             "${runner[@]}" > "$dst/perf.log" 2>&1
         ) || { echo "EP$ep $fabric failed; see $dst/{verify,perf}.log" >&2; exit 1; }
         echo "Finished EP$ep $fabric"

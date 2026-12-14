@@ -168,7 +168,7 @@ def detail_sheet(wb, points, ep, transport):
                                                          end_type="max", end_color="86C3B5"))
         row += 1
     ws.cell(row, 2, "逐 case 计时、负载别名与来源")
-    heading(ws, row+1, ["模式", "WQE / 门铃", "单次写 B", "BS × TopK", "BS × TopK 别名",
+    heading(ws, row+1, ["模式", "每 peer 每轮 WQE", "单次写 B", "BS × TopK", "BS × TopK 别名",
                         "单卡 GB/s", "平均极差 µs", "各轮极差 µs", "运行目录", "URMA SQ 策略"] +
                         ["MTE 槽数", "测试轮次", "触发条件（前项相对参考 %）", "通信 AIV",
                          "各路径每门铃 WQE 数:频次（所有 rank）"] + [f"Rank {r} 均时 µs" for r in range(ep)])
@@ -430,7 +430,7 @@ def verify_report(ep, grid, skipped, output):
     wb.remove(wb.active)
     ws = sheet(wb, "正确性校验", f"EP{ep} 通信正确性校验", [25,18,18,16,17,30])
     ws["B3"] = "通过项已完成所有 rank 的接收数据与填充区校验。"
-    heading(ws, 5, ["模式", "BS × TopK", "单次发送量（B）", "WQE / commit", "状态", "说明", "MTE 槽数"])
+    heading(ws, 5, ["模式", "BS × TopK", "单次发送量（B）", "每 peer 每轮 WQE", "状态", "说明", "MTE 槽数"])
     for i,case in enumerate(grid, 6):
         mode,t,size,batch = case[:4]
         slots = case[4] if len(case) == 5 else (4 if mode.startswith("mte") else 0)

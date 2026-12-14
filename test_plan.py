@@ -37,7 +37,7 @@ class TrafficTests(unittest.TestCase):
         self.assertCountEqual(aliases, {(b, k) for b in (*BS, 2048, 4096) for k in TOPK} | set(extra_batches(16)))
         args = SimpleNamespace(mode=None, total=None, sizes=None, batch=None, seed=17)
         grids = [cases(args, ep) for ep in EPS]
-        self.assertEqual(list(map(len, grids)), [4950, 5500, 1485, 1485, 1782])
+        self.assertEqual(list(map(len, grids)), [5775, 6325, 1485, 1485, 1782])
         self.assertEqual({b for m, _, _, b in grids[-1] if m.startswith("urma")}, {16})
         with self.assertRaises(ValueError):
             cases(SimpleNamespace(mode=["urma"], total=[1024], sizes=[4096], batch=[32], seed=17), 64)
@@ -48,6 +48,11 @@ class TrafficTests(unittest.TestCase):
                     for k in TOPK:
                         self.assertIn((bs, k), loads(ep)[bs*k])
         for ep, grid in zip(EPS, grids):
+            measured = {t for _, t, _, _ in grid}
+            for bs in (2048, 4096):
+                for k in TOPK:
+                    self.assertIn(bs*k, measured)
+                    self.assertIn((bs,k), loads(ep)[bs*k])
             expected = {bs*k for bs,k in extra_batches(ep)}
             self.assertTrue(expected.issubset({t for _,t,_,_ in grid}))
             for target, (bs,k) in zip(WRITE_TARGETS, extra_batches(ep)):
