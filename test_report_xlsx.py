@@ -48,6 +48,8 @@ class ReportTests(unittest.TestCase):
                 ws = wb[page]
                 self.assertEqual(len(ws.data_validations.dataValidation), 4)
                 self.assertEqual(ws["E14"].data_type, "f")
+                self.assertIn("INT(K14/I14)", ws["T14"].value)
+                self.assertIn("*M14", ws["U14"].value)
                 self.assertIn("跨分组参考", ws["H14"].value)
                 self.assertGreater(len(ws.conditional_formatting), 0)
 

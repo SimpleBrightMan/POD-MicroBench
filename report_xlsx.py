@@ -309,6 +309,9 @@ def comparison(wb, points, keys, grouped):
     ws["Q6"] = f'=COUNTIF({helper}$BD$2:$BD${len(alias_keys)+1},B6&"/"&C6&"/"&D6)>0'
     ws["S9"] = ws["S13"] = "MTE 最佳实测槽数"
     ws.column_dimensions["S"].width = 22
+    for row in (9, 13):
+        heading(ws, row, ["每对 rank 单向写次数", "每对 rank 单向有效字节"], start=20)
+    ws.column_dimensions["T"].width = ws.column_dimensions["U"].width = 24
     for j, (variant, batch) in enumerate(variants):
         r = 14+j
         if variant in ("rank", "half"):
@@ -343,6 +346,12 @@ def comparison(wb, points, keys, grouped):
             real = index(src, "O" if variant == "rank" else "P")
             ws[f"J{r}"] = f'=IF($P{r}=0,"",IF({real}>0,"{route}",IF({index(src,"B")}=1,"分组","不分组")))'
         ws[f"S{r}"] = f'=IF(COUNT(D{r})=1,{index(src,"T")},"")'
+        # A balanced directed edge gets floor(T/EP) or ceil(T/EP) full payloads.
+        for col, unit in (("T","1"), ("U",f"M{r}")):
+            lo = f"INT(K{r}/I{r})*{unit}"
+            hi_value = f"ROUNDUP(K{r}/I{r},0)*{unit}"
+            ws[f"{col}{r}"] = f'=IF(P{r}=0,"",IF(MOD(K{r},I{r})=0,{lo},{lo}&"–"&{hi_value}))'
+            ws[f"{col}{r}"].number_format = "#,##0"
         ws[f"L{r}"] = f'=IF($P{r}>0,K{r}-$F$6,"")'
         small_route = '"fullmesh + CLOS6"' if grouped or variant == "hybrid" else 'IF($B$6>8,"fullmesh + CLOS6","纯 fullmesh")'
         if variant in EXTRA_ROUTES:
@@ -356,7 +365,7 @@ def comparison(wb, points, keys, grouped):
                         f'"未测·最近包长",IF($Q$6,"实测","未测·同乘积参考")))))))))')
         ws[f"R{r}"] = f'=IF(AND(COUNT(D{r}:E{r})=2,Q{r}=MIN(Q$14:Q${end})),E{r},"")'
     ws["P10"] = f'=IF(COUNT(R14:R{end})=0,0,MATCH(MAX(R14:R{end}),R14:R{end},0))'
-    for c in "BCDEHIJKLMNS":
+    for c in "BCDEHIJKLMNSTU":
         ws[f"{c}10"] = f'=IF($P10=0,"",INDEX({c}14:{c}{end},$P10))'
     ws["B11"] = '=IF(P10=0,"无可用配对；见下方实测列",H10&"。采用 EP"&I10&" / "&J10&" / T="&K10&" / "&M10&" B")'
     for r in [10,*range(14,end+1)]:
@@ -385,6 +394,7 @@ def comparison(wb, points, keys, grouped):
     ws[f"B{foot+1}"] = "同范围按 |实测 T − 输入 T| 取最近值；名义门限按 peer。双核均摊门限，混合按路径权重分配。"
     ws[f"B{foot+2}"] = "每行 MTE 来自同一作业。不同链路单独建链测试时，MTE 实测基线也可能不同。"
     ws[f"B{foot+3}"] = "MTE 取同点实测的最高带宽；槽数在右侧 S 列。紫色 6 槽、绿色 4 槽、橙色 2 槽。"
+    ws[f"B{foot+4}"] = "T/U 列按来源配置计算一次通信中一个 rank 发给另一个 rank 的有效负载。混合路径合计，整数路由有余数时显示范围。"
     for c in "PQR":
         ws.column_dimensions[c].hidden = True
     ws.freeze_panes = "D7"
