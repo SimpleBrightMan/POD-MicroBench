@@ -138,34 +138,14 @@ static void fill(uintptr_t base, size_t bytes, unsigned rank)
     }
 }
 
-static void verify(uintptr_t dst, unsigned rank, size_t stride, size_t bytes, const std::vector<unsigned>& incoming)
-{
-    std::vector<uint32_t> tile(tileWords);
-    for (size_t peer = 0; peer < incoming.size(); ++peer) {
-        size_t valid = size_t(incoming[peer]) * bytes / 4;
-        if (valid > stride / 4) throw std::invalid_argument("incoming count exceeds slot");
-        for (size_t i = 0; i < stride / 4; i += tileWords) {
-            size_t n = std::min(tileWords, stride / 4 - i);
-            const void* ptr = reinterpret_cast<void*>(dst + peer * stride + i*4);
-            check(aclrtMemcpy(tile.data(), n*4, ptr, n*4, ACL_MEMCPY_DEVICE_TO_HOST), "verify D2H");
-            for (size_t j = 0; j < n; ++j) {
-                const uint32_t want = i+j < valid ? pattern(peer, rank * stride / 4 + i+j) : 0xCDCDCDCDu;
-                if (tile[j] != want)
-                    throw std::runtime_error("payload mismatch at receiver " + std::to_string(rank) + ", sender " +
-                        std::to_string(peer) + ", byte " + std::to_string(4*(i+j)));
-            }
-        }
-    }
-}
-
 static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t table, uint64_t program,
                     unsigned cores, unsigned rank, unsigned stride, unsigned bytes, unsigned batch, bool urma,
                     unsigned slots, unsigned sync, unsigned halfRanks, uintptr_t controlPeers)
 {
     if (urma && (batch == 0 || batch > kMaxWqesPerDoorbell)) throw std::invalid_argument("invalid WQE batch size");
     if (!urma && slots != 2 && slots != 4 && slots != 6) throw std::invalid_argument("invalid MTE ring depth");
-    if (sync && (!urma || batch != 16 || sync > 2 || !controlPeers || !cores || cores > 32 ||
-                 !halfRanks || halfRanks > 32 || rank >= 2*halfRanks))
+    if (!controlPeers || !cores || !halfRanks || halfRanks > 32 || rank >= 2*halfRanks ||
+        (sync && (!urma || batch != 16 || sync > 2 || cores > 32 || halfRanks != 32)))
         throw std::invalid_argument("invalid synchronization geometry");
     BenchArgs args{base, half, table, program, cores, rank, stride, bytes, batch, urma,
                    slots, sync, halfRanks, controlPeers};
@@ -174,7 +154,7 @@ static void enqueue(uintptr_t stream, uint64_t base, uint64_t half, uint64_t tab
 
 PYBIND11_MODULE(_pod, m)
 {
-    m.attr("peer_round_abi") = 1;
+    m.attr("peer_round_abi") = 2;
     m.attr("supports_urma_group32") = true;
     m.attr("control_bytes") = kControlBytes;
     m.def("ub_bytes", []() {
@@ -187,6 +167,18 @@ PYBIND11_MODULE(_pod, m)
         check(aclrtMemset(reinterpret_cast<void*>(addr), kControlBytes, 0, kControlBytes), "clear barrier state");
         check(aclrtMemcpy(reinterpret_cast<void*>(addr), sizeof(one), &one, sizeof(one),
                           ACL_MEMCPY_HOST_TO_DEVICE), "initialize biased arrival count");
+    });
+    // Called only after the entire sweep has finished and the profiler has stopped.
+    m.def("check_barrier", [](uintptr_t addr, unsigned rank, unsigned ep, int launches) {
+        if (ep > 64 || rank >= ep) throw std::invalid_argument("invalid barrier width");
+        int32_t lines[kControlBytes / sizeof(int32_t)];
+        check(aclrtMemcpy(lines, sizeof(lines), reinterpret_cast<void*>(addr), sizeof(lines),
+                          ACL_MEMCPY_DEVICE_TO_HOST), "read completed barrier");
+        for (unsigned peer = 0; peer < ep; ++peer) {
+            unsigned line = peer == rank ? kEndEpochLine : kEndInboxLine + peer;
+            if (lines[line * (kControlLine / sizeof(int32_t))] != launches)
+                throw std::runtime_error("wrong end epoch from rank " + std::to_string(peer));
+        }
     });
     m.attr("urma_sq_policy") = "ub-batch-tail-so";
     m.def("aic_count", []() {
@@ -205,7 +197,20 @@ PYBIND11_MODULE(_pod, m)
         pod_probe(reinterpret_cast<void*>(stream), table, depths, slots);
         check(aclrtSynchronizeStream(reinterpret_cast<void*>(stream)), "read queue depths");
     });
-    m.def("verify", &verify);
+    m.attr("check_threads") = kCheckThreads;
+    m.def("check_async", [](uintptr_t stream, uint64_t base, uint64_t half, uint32_t rank,
+                            uint32_t ep, uint32_t cores, uint32_t stride, uint64_t peers,
+                            uint64_t validWords, uint64_t errors) {
+        BenchArgs a{};
+        a.window = base;
+        a.half = half;
+        a.rank = rank;
+        a.halfRanks = ep / 2;
+        a.cores = cores;
+        a.stride = stride;
+        a.controlPeers = peers;
+        pod_check_async(reinterpret_cast<void*>(stream), a, validWords, errors);
+    });
     m.def("poison", [](uintptr_t dst, size_t bytes) {
         check(aclrtMemset(reinterpret_cast<void*>(dst), bytes, 0xCD, bytes), "poison receive slots");
     });

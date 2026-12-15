@@ -4,7 +4,7 @@ import csv
 import json
 import os
 import random
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite
@@ -12,7 +12,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from adaptive import candidates, first_pass, followups
-from plan import BATCHES, CQ_INTERVAL, EPS, HALF_SYNC, MTE_SLOTS, POD_TOTALS, RAILS, RANK_SYNC, SIZES, count, extra_batches, loads, modes, paths, round_stats, schedule
+from plan import (BATCHES, CQ_INTERVAL, EPS, HALF_SYNC, MTE_ROTATIONS, MTE_SLOTS, POD_TOTALS,
+                  RAILS, RANK_SYNC, SIZES, count, extra_batches, loads, modes, paths, rotate_mte,
+                  rotation_steps, round_stats, schedule)
 from topology import read_device, resolve
 
 
@@ -66,6 +68,22 @@ def gather(value):
     result = [None] * dist.get_world_size()
     dist.all_gather_object(result, value)
     return result
+
+
+def select_trial(results, steps):
+    """Choose one schedule for all ranks, retaining complete paired samples."""
+    sent = [sum(r["path_bytes"].values()) for r in results]
+    timings = [r.pop("trial_times_us") for r in results]
+    trials = []
+    for i, step in enumerate(steps):
+        times = [rank[i] for rank in timings]
+        stats = round_stats(list(zip(*times)), sent)
+        trials.append(dict(step=step, times_us=times, **stats))
+    best = max(trials, key=lambda trial: trial["mean_card_payload_GBs"])
+    for rank, times in zip(results, best["times_us"]):
+        rank["times_us"] = times
+    stats = {k: v for k, v in best.items() if k not in ("times_us", "step")}
+    return stats, best["step"], trials if best["step"] else []
 
 
 def commit_stats(work, batch):
@@ -173,14 +191,34 @@ def create_window(core, rank, ep, capacity, endpoint, timeout):
     return core.create_megamoe_runtime(rank, ep, capacity, endpoint, timeout)
 
 
-def submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, enqueue):
+@contextmanager
+def record_graph(torch):
+    # Record on a side stream before timing. The arguments point to the persistent
+    # workspace, channel handles and programs owned by run() for the entire sweep.
+    graph = torch.npu.NPUGraph()
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        graph.capture_begin()
+        try:
+            yield graph, stream.npu_stream
+        finally:
+            graph.capture_end()
+
+
+def capture_sweep(torch, launches, enqueue):
+    with record_graph(torch) as (graph, stream):
+        for launch in launches:
+            for _ in range(20):
+                enqueue(stream, *launch)
+    return graph
+
+
+def submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, graph):
     dist.all_reduce(token, group=hccl_group)
     torch.npu.synchronize()
     for _ in range(20):
         torch.exp(exp_input, out=exp_output)
-    for launch in launches:
-        for _ in range(20):
-            enqueue(*launch)
+    graph.replay()
 
 
 def read_samples(directory, case_count):
@@ -204,6 +242,7 @@ def read_samples(directory, case_count):
 
 
 def profile_pass(profiler, torch, dist, args, ep, rank, pass_no, hccl_group, token, exp_input, exp_output, launches, enqueue):
+    graph = capture_sweep(torch, launches, enqueue)
     if args.pipe_profile:
         trace_path = Path(args.pipe_profile) / f"ep{ep}-rank{rank}-{os.getpid()}-pass{pass_no}"
         trace_path.mkdir(parents=True)
@@ -219,7 +258,7 @@ def profile_pass(profiler, torch, dist, args, ep, rank, pass_no, hccl_group, tok
                 **({"aic_metrics": profiler.AiCMetrics.PipeUtilization} if args.pipe_profile else {}),
                 export_type=profiler.ExportType.Text),
         ):
-            submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, launches, enqueue)
+            submit_sweep(torch, dist, hccl_group, token, exp_input, exp_output, graph)
             # The final case has been enqueued. Flush once before profile export.
             torch.npu.synchronize()
         return read_samples(trace, len(launches))
@@ -251,8 +290,8 @@ def run(args):
     core = require_native("POD-MicroBench")
     import _pod
 
-    if getattr(_pod, "peer_round_abi", 0) != 1:
-        raise RuntimeError("per-QP owner and round quotas require rebuilding the native extension")
+    if getattr(_pod, "peer_round_abi", 0) != 2:
+        raise RuntimeError("the device end barrier requires rebuilding the native extension")
     sq_policy = getattr(_pod, "urma_sq_policy", None)
     if any(m.startswith("urma") for m in selected) and sq_policy != "ub-batch-tail-so":
         raise RuntimeError("URMA needs the UB-batched native kernel; rebuild without --skip-build")
@@ -279,16 +318,13 @@ def run(args):
         raise ValueError("rank arguments or AIC counts disagree")
 
     # Both the MTE mappings and the URMA registrations cover this single persistent window.
-    # Each sender owns a fixed stripe on every receiver even when ranks drift
-    # into different cases (different message sizes and counts) during the sweep.
+    # Each sender owns a fixed stripe on every receiver and a separate flag line.
     stride = max(payload_stride(t, s, ep) for _, t, s, _ in grid)
     max_span = ep * stride
     alignment = 2 << 20
     capacity = ((2 * max_span + alignment - 1) // alignment) * alignment
     half = capacity // 2
-    sync_needed = any(m in selected for m in (RANK_SYNC, HALF_SYNC))
-    if sync_needed:
-        capacity += ((_pod.control_bytes + alignment - 1) // alignment) * alignment
+    capacity += ((_pod.control_bytes + alignment - 1) // alignment) * alignment
     session = create_window(core, rank, ep, capacity, endpoint, args.timeout)
     base = core.megamoe_workspace_address(session)
     stream = torch.npu.current_stream().npu_stream
@@ -296,12 +332,9 @@ def run(args):
     def tensor(values, dtype):
         return torch.tensor(values, dtype=dtype, device="npu")
 
-    control = None
-    if sync_needed:
-        _pod.init_control(base + 2*half)
-        control = tensor([_pod.peer_base(base + 2*half, p) if
-                          p == rank or (HALF_SYNC in selected and p//32 == rank//32) else 0
-                          for p in range(ep)], torch.int64)
+    control_base = base + 2*half
+    _pod.init_control(control_base)
+    control = tensor([_pod.peer_base(control_base, p) for p in range(ep)], torch.int64)
     tables = {}
     links = {}
     endpoints = {}
@@ -339,11 +372,17 @@ def run(args):
         if key not in cache:
             work = schedule(ep, total, rank, cores, mode, batch)
             counts, by_path = accounting(work, urma)
-            cache[key] = (tensor(encode(work), torch.int32), counts, by_path, work)
-        program, counts, _, _ = cache[key]
+            if urma:
+                programs = {0: tensor(encode(work), torch.int32)}
+            else:
+                programs = {step: tensor(encode(rotate_mte(work, step)), torch.int32)
+                            for step in rotation_steps(ep, total, cores)}
+            cache[key] = (programs, counts, by_path, work)
+        programs, counts, _, _ = cache[key]
         sync = {RANK_SYNC: 1, HALF_SYNC: 2}.get(mode, 0)
-        launches[case] = (stream, base, half, tables[urma].data_ptr(), program.data_ptr(), len(counts),
-                          rank, stride, size, batch, urma, slots, sync, ep//2, control.data_ptr() if sync else 0)
+        launches[case] = [(base, half, tables[urma].data_ptr(), program.data_ptr(), len(counts),
+                           rank, stride, size, batch, urma, slots, sync, ep//2, control.data_ptr())
+                          for program in programs.values()]
     if not grid:
         endpoints.clear()
         session.close()
@@ -358,22 +397,36 @@ def run(args):
         print(directory, flush=True)
 
     if args.verify_only:
-        for (_, total, size, _, _), launch in launches.items():
-            _pod.poison(base + half, max_span)
-            torch.npu.synchronize()
-            dist.barrier()
-            _pod.enqueue(*launch)
-            torch.npu.synchronize()
-            dist.barrier()
-            incoming = [count(ep, total, p, rank) if p != rank else 0 for p in range(ep)]
-            _pod.verify(base + half, rank, stride, size, incoming)
+        checks = [(case, launch) for case, variants in launches.items() for launch in variants]
+        valid = tensor([[count(ep, t, p, rank) * size // 4 if p != rank else 0 for p in range(ep)]
+                        for (_, t, size, _, _), _ in checks], torch.int32)
+        errors = torch.full((len(checks), cores * _pod.check_threads), -1, dtype=torch.int32, device="npu")
+        _pod.poison(base + half, max_span)
+        with record_graph(torch) as (graph, capture_stream):
+            for i, (_, launch) in enumerate(checks):
+                _pod.enqueue(capture_stream, *launch)
+                _pod.check_async(capture_stream, base, half, rank, ep, cores, stride, control.data_ptr(),
+                                 valid[i].data_ptr(), errors[i].data_ptr())
+        torch.npu.synchronize()
+        dist.barrier()
+        graph.replay()
+        # One host readback after the entire verification graph. The checker
+        # also exchanges flags before any rank can reuse a poisoned stripe.
+        result = errors.cpu()
+        _pod.check_barrier(control_base, rank, ep, 2 * len(checks))
+        failed = result.nonzero()
+        if failed.numel():
+            i, lane = failed[0].tolist()
+            word = result[i, lane].item() - 1
+            peer, offset = divmod(word * 4, stride)
+            raise RuntimeError(f"check {i} {checks[i][0]} failed at receiver {rank}, sender {peer}, byte {offset}")
         dist.barrier()
         endpoints.clear()
         session.close()
         dist.destroy_process_group()
         if rank == 0:
             verify_report(ep, all_cases, skipped, directory / "verification.xlsx")
-            print(f"Verified all {len(all_cases)} eligible variants; skipped settings: {skipped}", flush=True)
+            print(f"Verified all {len(all_cases)} eligible variants ({len(checks)} launches); skipped settings: {skipped}", flush=True)
             print(directory / "verification.xlsx", flush=True)
         return
 
@@ -385,11 +438,12 @@ def run(args):
         metadata = dict(ep=ep, cores=cores, batch=args.batch, seed=args.seed, warmup=10, repeats=10,
                         timing="profiler pod_transfer duration (us)", exp_shape=[20000, 30000], exp_dtype="float32",
                         exp_repeats=20, stride=stride, selected=selected, mte_slot_depths=list(MTE_SLOTS),
-                        forced_mte_slots=args.mte_slots, control_bytes=_pod.control_bytes if sync_needed else 0,
+                        forced_mte_slots=args.mte_slots, control_bytes=_pod.control_bytes,
+                        end_barrier="syncall-mte-epoch-syncall", mte_rotations=MTE_ROTATIONS, submission="npu-graph",
                         ub_bytes=ub_bytes, plateau_pct=args.plateau_pct, candidates=all_cases, passes=[],
                         pipe_profile=bool(args.pipe_profile),
                         order=[], skipped=skipped, min_sq_cq=capabilities, cqe_interval=CQ_INTERVAL,
-                        urma_sq_policy=sq_policy if True in tables else None, peer_round_abi=1,
+                        urma_sq_policy=sq_policy if True in tables else None, peer_round_abi=_pod.peer_round_abi,
                         payload_rails=sorted({rail for links_to_peer in links.values() for rail in links_to_peer}),
                         inventory=inventory, endpoints=all_links, capacity=capacity)
         (directory / "run.json").write_text(json.dumps(metadata, indent=2))
@@ -404,33 +458,43 @@ def run(args):
     rates = {}
     reasons = {}
     pass_no = 0
+    completed = 0
     while pending:
         pass_no += 1
+        sweep = [launch for case in pending for launch in launches[case]]
         if rank == 0:
-            metadata["passes"].append(dict(pass_no=pass_no, count=len(pending)))
+            metadata["passes"].append(dict(pass_no=pass_no, count=len(pending), trials=len(sweep)))
             metadata["order"].extend(pending)
             (directory / "run.json").write_text(json.dumps(metadata, indent=2))
-            print(f"Profiling pass {pass_no}: {len(pending)} variants", flush=True)
+            print(f"Profiling pass {pass_no}: {len(pending)} variants, {len(sweep)} trials", flush=True)
         local_times = profile_pass(torch_npu.profiler, torch, dist, args, ep, rank, pass_no, hccl_group,
-                                   token, exp_input, exp_output, [launches[c] for c in pending], _pod.enqueue)
-        for case_key, times in zip(pending, local_times):
+                                   token, exp_input, exp_output, sweep, _pod.enqueue)
+        completed += len(sweep) * 20
+        _pod.check_barrier(control_base, rank, ep, completed)
+        if rank == 0:
+            metadata["passes"][-1]["end_epoch"] = completed
+        offset = 0
+        for case_key in pending:
             mode, total, size, batch, slots = case_key
-            _, counts, by_path, work = cache[mode, total, batch]
+            programs, counts, by_path, work = cache[mode, total, batch]
+            times = local_times[offset:offset+len(programs)]
+            offset += len(programs)
             # All device work and trace parsing have completed before host aggregation.
             hist, rail_hist, full_batches = commit_stats(work, batch)
-            local_result = dict(times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
+            local_result = dict(trial_times_us=times, core_calls=counts, path_bytes={k: size*v for k, v in by_path.items()},
                                 wqes_per_doorbell=hist, rail_batches=rail_hist, full_qp_batches=full_batches)
             results = gather(local_result)
             if rank == 0:
-                samples = list(zip(*(r["times_us"] for r in results)))
+                stats, rotation, trials = select_trial(results, programs)
                 sent = [sum(r["path_bytes"].values()) for r in results]
-                stats = round_stats(samples, sent)
                 rates[case_key] = stats["mean_card_payload_GBs"]
                 case = dict(mode=mode, ep=ep, owner_aivs=len(counts), mte_slots=slots, pass_no=pass_no, trigger=reasons.get(case_key),
+                            mte_rotation=rotation, rotation_trials=trials,
                             total=total, bytes_per_call=size, doorbell_batch=batch, aliases=loads(ep)[total],
                             ranks=results, **stats)
                 raw.write(json.dumps(case) + "\n")
                 row = dict(mode=mode, ep=ep, mte_slots=slots, pass_no=pass_no, assignments=total, bytes_per_call=size, doorbell_batch=batch,
+                           mte_rotation=rotation,
                            doorbells=sum(sum(r["wqes_per_doorbell"].values()) for r in results),
                            full_batches=sum(r["full_qp_batches"] for r in results),
                            sum_payload_bytes=sum(sent), min_rank_bytes=min(sent), max_rank_bytes=max(sent),
@@ -495,6 +559,7 @@ def main():
             phase_calls = [sum(s.count for spans in work for s in spans if s.phase == phase)
                            for phase in range(2 if mode.endswith("-group32") else 1)]
             print(json.dumps(dict(ep=ep, rank=args.rank, mode=mode, total=total, aliases=loads(ep)[total],
+                                  mte_rotations=list(rotation_steps(ep, total, args.aics or 32)) if slots else [],
                                   bytes_per_call=size, core_calls=calls, phase_calls=phase_calls, doorbell_batch=batch,
                                   mte_slots=slots, selection="initial" if case in initial else "conditional",
                                   wqes_per_doorbell=doorbells(work, batch), path_bytes={p:n*size for p,n in by_path.items()})))

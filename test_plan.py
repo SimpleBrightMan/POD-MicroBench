@@ -1,24 +1,67 @@
 import unittest
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from bench import accounting, cases, create_window, doorbells, encode, payload_stride, qualify, read_samples, submit_sweep, validate_hosts
+from bench import capture_sweep, select_trial
 from plan import BATCHES, BS, EPS, POD_TOTALS, RAILS, SIZES, TOPK, WRITE_TARGETS, count, extra_batches, loads, modes, paths, round_stats, schedule
+from plan import MTE_ROTATIONS, Span, rotate_mte, rotation_steps
 from topology import resolve
 
 
 class TrafficTests(unittest.TestCase):
+    def test_rotate_mte(self):
+        spans = [[Span(1, 3, 19, 0), Span(2, 0, 10, 0), Span(32, 4, 1, 1)], []]
+        self.assertEqual(rotate_mte(spans, 8), [[Span(1, 3, 8, 0), Span(2, 0, 8, 0),
+                                                Span(1, 11, 8, 0), Span(2, 8, 2, 0),
+                                                Span(1, 19, 3, 0), Span(32, 4, 1, 1)], []])
+        self.assertEqual(list(rotation_steps(8, 2048, 32)), [8])
+        self.assertEqual(list(rotation_steps(8, 2049, 32)), [8, 16])
+        self.assertEqual(list(rotation_steps(8, 4097, 32)), [8, 16, 32])
+        for ep in EPS:
+            for mode in ("mte", "mte-group32") if ep == 64 else ("mte",):
+                original = schedule(ep, 65536, ep-1, 32, mode)
+                for step in MTE_ROTATIONS:
+                    rotated = rotate_mte(original, step)
+                    self.assertEqual(accounting(rotated, False), accounting(original, False))
+                    for before, after in zip(original, rotated):
+                        self.assertEqual([s.phase for s in after], sorted(s.phase for s in after))
+                        self.assertTrue(all(0 < s.count <= step for s in after))
+                        for span in before:
+                            chunks = [s for s in after if s.peer == span.peer]
+                            self.assertEqual([s.first for s in chunks],
+                                             list(range(span.first, span.first+span.count, step)))
+                            self.assertEqual(sum(s.count for s in chunks), span.count)
+
+    def test_one_rotation_for_the_entire_case(self):
+        results = [dict(path_bytes={"auto": 1000}, trial_times_us=times)
+                   for times in ([[1, 1], [2, 2], [5, 5]], [[10, 10], [2, 2], [1, 1]])]
+        stats, step, trials = select_trial(results, MTE_ROTATIONS)
+        self.assertEqual(step, 32)
+        self.assertEqual([r["times_us"] for r in results], [[5, 5], [1, 1]])
+        self.assertAlmostEqual(stats["mean_card_payload_GBs"], 0.6)
+        self.assertEqual(stats["round_range_us"], [4, 4])
+        self.assertEqual(len(trials), 3)
+
     def test_submission_order(self):
         calls = []
-        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync")),
-                                exp=lambda x, out: calls.append(("exp", x, out)))
+        graph = SimpleNamespace(capture_begin=lambda: calls.append("begin"),
+                                capture_end=lambda: calls.append("end"),
+                                replay=lambda: calls.append("replay"))
+        npu = SimpleNamespace(synchronize=lambda: calls.append("sync"), NPUGraph=lambda: graph,
+                              Stream=lambda: SimpleNamespace(npu_stream=7), stream=nullcontext)
+        torch = SimpleNamespace(npu=npu, exp=lambda x, out: calls.append(("exp", x, out)))
         dist = SimpleNamespace(all_reduce=lambda x, group: calls.append(("reduce", x, group)))
-        submit_sweep(torch, dist, "hccl", "token", "src", "dst", [(1,), (2,)], calls.append)
+        captured = capture_sweep(torch, [(1,), (2,)], lambda *args: calls.append(args))
+        self.assertEqual(calls, ["begin"] + [(7, 1)]*20 + [(7, 2)]*20 + ["end"])
+        calls.clear()
+        submit_sweep(torch, dist, "hccl", "token", "src", "dst", captured)
         self.assertEqual(calls, [("reduce", "token", "hccl"), "sync"] +
-                         [("exp", "src", "dst")] * 20 + [1] * 20 + [2] * 20)
+                         [("exp", "src", "dst")] * 20 + ["replay"])
 
     def test_profile_round_mapping(self):
         with tempfile.TemporaryDirectory() as trace:

@@ -2,7 +2,7 @@
 
 在共享盘的主节点依次跑 **2 机 EP16、4 机 EP32、8 机 EP64**，每机 8 卡。交付每个 EP、每种传输方式下的**单卡上行有效带宽（GB/s）**。EP64 需要在相同负载下分别比较 MTE 和 URMA 的分组与不分组。每个 EP 的正式测试用一个作业提交所有模式和 case，复用同一批链路。
 
-**本轮交付只接受新版本结果。** 更新 main 后重新构建原生扩展，记录提交号。上次和今早之前的结果均作废；用新的输出目录，并检查每份 `run.json.peer_round_abi == 1`。本会话交付单机 EP4/EP8 工作簿，接手会话负责以下三种多机规模并合并为一张表格文件。EP16 仍使用每个远端 peer 一个 owner 的 15 核版本，是否解除下发瓶颈以本次测量为准。
+**本轮交付只接受新版本结果。** 更新 main 后重新构建原生扩展，记录提交号。使用新的输出目录，检查每份 `run.json` 的 `peer_round_abi == 2`、`submission == "npu-graph"` 和 `end_barrier == "syncall-mte-epoch-syncall"`。旧版的带宽分母未包含每次通信的全 EP 结束屏障。接手会话负责以下三种多机规模并合并为一张表格文件。
 
 ## 1. 测什么
 
@@ -39,6 +39,8 @@ k = 1024 次。固定 TopK8，选择最接近目标出卡次数的整数 BS。�
 
 指标取每个 case 的实测 `mean_card_payload_GBs`。默认阈值 **3%**，通过 `--plateau-pct` 调整。一次建链，最多三轮性能 sweep。每轮结束后 rank 0 根据实测带宽选择下一轮并广播名单，避免各 rank 排入不同的同步 kernel。
 
+每档 MTE 槽位内部依次尝试连续写 8、16、32 次后轮转 peer，合并发送顺序相同的档位。各 rank 共用同一个获胜粒度，按全体 rank 平均带宽选优，再做槽位复测决策。EP64 分组时先轮转完组内 peer，排空后再轮转组外 peer。Excel 中每个槽位只展示最快实测值。复核粒度及各 rank 计时可查看 `cases.jsonl` 的 `mte_rotation` 和 `rotation_trials`。
+
 - **MTE**：按全体 rank 的最小 UB 容量，按单次写字节数选择能容纳的最大 6/4/2 槽。首轮对每个点分别找「同发射次数、小包长」和「同包长、少发射次数」的已测候选，取带宽最高的候选作参考。大点增益 ≤3%（含下降）才降低一档重测。若四槽相对同一 case 六槽仍未提升超过 3%，再测两槽。最小点没有更小参照时保留首轮结果。两种 MTE 调度分别判定。手工只测一档可用 `--mte-slots 2|4|6`。
 - **EP64 URMA**：0–31 和 32–63 各为一个半区。首轮对同一 T、包长测 `urma`（两条 SQ 交错提交）和 `urma-group32`（单核先排空半区内的 CQ）。二者相对带宽差的**绝对值** ≤3% 时，才测 `urma-rank-group32`；若它与前一档单核排空也相差 ≤3%，再测 `urma-half-group32`。增幅或降幅超出阈值都停止升级。单独点名一种模式即可直接测该模式。
 - **rank 软同步**：同半区的本核数据排空后，所有 32 个 AIV 各做一次 atomicAdd，空负载的核也参加。计数初值为 1，第 e 次屏障等待条件为 `counter <= e × 32`，每次未满足等待 64 个 SystemCycle 再读。第一次到 33 释放，整段运行复用单调递增计数。
@@ -46,7 +48,7 @@ k = 1024 次。固定 TopK8，选择最接近目标出卡次数的整数 BS。�
 
 ## 2. 从共享目录启动
 
-首次测试重新编译扩展（本次改变了 kernel ABI）。检查 `run.json.urma_sq_policy` 为 `ub-batch-tail-so`。所有 URMA 对照共用 owner、EID、QP、WQE/CQE 策略和 payload 布局。同步模式额外需要 MTE 映射和独立的 flag 区。
+首次测试重新编译扩展（本次改变了 kernel ABI）。检查 `run.json.urma_sq_policy` 为 `ub-batch-tail-so`。所有 URMA 对照共用 owner、EID、QP、WQE/CQE 策略和 payload 布局。每种模式都需要全 EP 的 MTE 映射来交换结束 flag，torch_npu 需要支持 `torch.npu.NPUGraph`。
 
 在节点 0 的**宿主机**打开 Bash，进入所有主机及目标容器都能以相同绝对路径读写的工程根目录，使用带 `urma-group32` 的版本。记录 `git rev-parse HEAD`。每台机器需要兼容的 Ascend950 POD、CANN、torch/torch_npu、PyBind11、带 MegaMoE 的 DeepEP，控制面使用 Gloo，前置 all-reduce 使用 HCCL。主节点需能免密 SSH 到其余节点。
 
@@ -71,7 +73,7 @@ git rev-parse HEAD
 
 默认 torchrun 占 29600，SHMEM 占 29630 和 29632；可用 `--master-port`、`--shmem-port` 更改。启动器默认设置 HCCL 设备端口范围 34000–34127、主机端口范围 34200–34327、`HCCL_OP_EXPANSION_MODE=AIV`。遇到端口冲突，选择各节点可用的范围。建议记录开跑时及测试期间的 `npu-smi info`，标记同卡其他任务。
 
-最大 case 每卡发送与接收各预留 768 MiB，payload 窗口合计 **1.5 GiB**。EP64 软同步额外分配按 2 MiB 对齐的控制区，用于 rank 到齐计数、各核 epoch、半区入站 flag 与本地放行标记。超过 1 GiB 时使用通用 MTE SHMEM Runtime。前置 Exp 另需两块 20000 × 30000 的 FP32 张量，合计 4.8 GB。
+最大 case 每卡发送与接收各预留 768 MiB，payload 窗口合计 **1.5 GiB**。所有模式额外预留 2 MiB 控制区。全 EP 的结束轮次和入站 flag 与 EP64 的半区屏障各用独立缓存行。超过 1 GiB 时使用通用 MTE SHMEM Runtime。前置 Exp 另需两块 20000 × 30000 的 FP32 张量，合计 4.8 GB。
 
 ## 3. 先校验，再跑性能
 
@@ -95,7 +97,7 @@ done
 
 正确性作业不按带宽筛选，逐字检查所有可执行的候选深度与同步模式。上例覆盖稀疏边、两档大 BS 和最大窗口。六槽及队列均可用时，EP16/32/64 应分别验证 24、24、60 个变体。
 
-每个性能 sweep 开头做一次 HCCL all-reduce、一次 `torch.npu.synchronize()` 和 20 次 Exp，然后每个入选 case 连续 20 次通信，前 10 次预热，后 10 次计时。链路和全部任务表在首轮前准备好；筛选发生在两次 sweep 之间，每个 sweep 内不插入额外的 host 同步。
+每个性能 sweep 提前录制通信图，执行一次 HCCL all-reduce、一次 `torch.npu.synchronize()` 和 20 次 Exp 后异步回放整张图。每个候选连续 20 次通信，前 10 次预热，后 10 次计时。每次通信结束前在设备端执行 SyncAll、全 EP 互发 flag、等待本地收齐、SyncAll。屏障计入耗时，flag 字节不计入 payload。整图结束后才回读控制区。检查 `run.json.passes` 中每轮的 `end_epoch` 等于截至该轮的累计 `trials × 20`，逻辑 case 数仍按 `count` 统计。
 
 单独复查 EP64 大 BS 对照可执行：
 ```bash

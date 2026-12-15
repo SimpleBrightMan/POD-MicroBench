@@ -3,6 +3,8 @@
 
 #if defined(__NPU_DEVICE__)
 #include "direct_lane.hpp"
+#include "simt_api/common_functions.h"
+#include "simt_api/device_functions.h"
 using namespace AscendC;
 
 template <unsigned slots>
@@ -121,6 +123,35 @@ __aicore__ inline void Backoff64()
     while (GetSystemCycle() - start < 64U) {}
 }
 
+// Each (receiver, sender) pair owns one cache line. No host resets between launches.
+__aicore__ inline void ExchangeFlags(const BenchArgs& a, uint32_t first, uint32_t width,
+                                     uint32_t inbox, int32_t epoch, uint32_t worker, uint32_t workers)
+{
+    if (worker >= width - 1) return;
+    constexpr uint32_t step = kControlLine / sizeof(int32_t);
+    auto* peers = reinterpret_cast<__gm__ uint64_t*>(a.controlPeers);
+    auto* local = reinterpret_cast<__gm__ int32_t*>(asc_load_dev(peers + a.rank));
+    uint32_t mySlot = a.rank - first;
+    LocalTensor<int32_t> flag(TPosition::VECCALC, 0, 8);
+    for (unsigned i = 0; i < 8; ++i) flag.SetValue(i, epoch);
+    SetFlag<HardEvent::S_MTE3>(0);
+    WaitFlag<HardEvent::S_MTE3>(0);
+    for (uint32_t delta = worker + 1; delta < width; delta += workers) {
+        uint32_t peer = first + (mySlot ^ delta);
+        GlobalTensor<int32_t> dst;
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(asc_load_dev(peers + peer))
+                            + (inbox + mySlot) * step);
+        dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        DataCopy(dst, flag, 8);
+    }
+    SetFlag<HardEvent::MTE3_S>(0);
+    WaitFlag<HardEvent::MTE3_S>(0);
+    for (uint32_t delta = worker + 1; delta < width; delta += workers) {
+        auto* incoming = local + (inbox + (mySlot ^ delta)) * step;
+        while (ReadGmByPassDCache(incoming) < epoch) Backoff64();
+    }
+}
+
 __aicore__ inline void PhaseBarrier(const BenchArgs& a, uint32_t core)
 {
     auto* peers = reinterpret_cast<__gm__ uint64_t*>(a.controlPeers);
@@ -138,25 +169,7 @@ __aicore__ inline void PhaseBarrier(const BenchArgs& a, uint32_t core)
     auto* released = local + step;
     if (core == 0) {
         uint32_t first = a.rank / a.halfRanks * a.halfRanks;
-        uint32_t mySlot = a.rank - first;
-        LocalTensor<int32_t> flag(TPosition::VECCALC, 0, 8);
-        for (unsigned i = 0; i < 8; ++i) flag.SetValue(i, epoch);
-        SetFlag<HardEvent::S_MTE3>(0);
-        WaitFlag<HardEvent::S_MTE3>(0);
-        for (uint32_t peer = first; peer < first + a.halfRanks; ++peer) {
-            if (peer == a.rank) continue;
-            GlobalTensor<int32_t> dst;
-            dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(asc_load_dev(peers + peer))
-                                + (kInboxBaseLine + mySlot) * step);
-            dst.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-            DataCopy(dst, flag, 8);
-        }
-        SetFlag<HardEvent::MTE3_S>(0);
-        WaitFlag<HardEvent::MTE3_S>(0);
-        for (uint32_t slot = 0; slot < a.halfRanks; ++slot) {
-            if (slot == mySlot) continue;
-            while (ReadGmByPassDCache(local + (kInboxBaseLine + slot) * step) < epoch) Backoff64();
-        }
+        ExchangeFlags(a, first, a.halfRanks, kInboxBaseLine, epoch, 0, 1);
         asc_store_dev(released, epoch);
         asc_sync_data_barrier(DSB_DDR);
     } else {
@@ -174,6 +187,42 @@ __aicore__ inline void RunUrma(const BenchArgs& a, __gm__ Span* spans, uint32_t 
     if (a.sync) PhaseBarrier(a, core);
     if (split < size) RunUrmaPhase(a, spans + split, size - split);
 }
+
+__aicore__ inline void EndBarrier(const BenchArgs& a, uint32_t core, bool owner)
+{
+    auto* epoch = reinterpret_cast<__gm__ int32_t*>(a.window + 2*a.half + kEndEpochLine*kControlLine);
+    if (owner && core == 0) {
+        asc_store_dev(epoch, ReadGmByPassDCache(epoch) + 1);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+    // Both subblocks join each local barrier. Only AIV1 sends or polls flags.
+    AscendC::SyncAll<true>();
+    if (owner) ExchangeFlags(a, 0, 2*a.halfRanks, kEndInboxLine,
+                             ReadGmByPassDCache(epoch), core, a.cores);
+    AscendC::SyncAll<true>();
+}
+
+// Verification-only. Record the first bad word per lane and poison the stripe
+// again, so a missed write cannot be hidden by an earlier launch.
+__simt_vf__ __launch_bounds__(kCheckThreads) inline void CheckWords(
+    __gm__ uint32_t* received, __gm__ uint32_t* valid, __gm__ uint32_t* errors,
+    uint32_t rank, uint32_t stride, uint32_t ep, uint32_t core, uint32_t cores)
+{
+    uint32_t lane = core * kCheckThreads + threadIdx.x;
+    uint32_t bad = 0;
+    for (uint32_t peer = 0; peer < ep; ++peer) {
+        uint32_t limit = valid[peer];
+        for (uint32_t i = lane; i < stride; i += cores * kCheckThreads) {
+            uint32_t off = peer * stride + i;
+            uint32_t expected = i < limit ?
+                ((rank * stride + i) * 0x9e3779b1u) ^ ((peer + 1) * 0x85ebca77u) : 0xCDCDCDCDu;
+            if (received[off] != expected && !bad) bad = off + 1;
+            received[off] = 0xCDCDCDCDu;
+        }
+    }
+    errors[lane] = bad;
+    asc_threadfence();
+}
 #endif
 
 __mix__(1, 2) __global__ __aicore__ void pod_transfer(BenchArgs a)
@@ -181,15 +230,18 @@ __mix__(1, 2) __global__ __aicore__ void pod_transfer(BenchArgs a)
 #if defined(__NPU_DEVICE__)
     AscendC::InitSocState();
     if constexpr (g_coreType == AIV) {
-        if (AscendC::GetSubBlockIdx() != 1) return;
+        bool owner = AscendC::GetSubBlockIdx() == 1;
         uint32_t core = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
-        auto* offsets = reinterpret_cast<__gm__ uint32_t*>(a.program);
-        auto* spans = reinterpret_cast<__gm__ Span*>(offsets + a.cores + 1);
-        uint32_t first = offsets[core], n = offsets[core + 1] - first;
-        if (a.urma) RunUrma(a, spans + first, n, core);
-        else if (a.slots == 6) RunMte<6>(a, spans + first, n);
-        else if (a.slots == 4) RunMte<4>(a, spans + first, n);
-        else RunMte<2>(a, spans + first, n);
+        if (owner) {
+            auto* offsets = reinterpret_cast<__gm__ uint32_t*>(a.program);
+            auto* spans = reinterpret_cast<__gm__ Span*>(offsets + a.cores + 1);
+            uint32_t first = offsets[core], n = offsets[core + 1] - first;
+            if (a.urma) RunUrma(a, spans + first, n, core);
+            else if (a.slots == 6) RunMte<6>(a, spans + first, n);
+            else if (a.slots == 4) RunMte<4>(a, spans + first, n);
+            else RunMte<2>(a, spans + first, n);
+        }
+        EndBarrier(a, core, owner);
     }
 #endif
 }
@@ -197,6 +249,30 @@ __mix__(1, 2) __global__ __aicore__ void pod_transfer(BenchArgs a)
 extern "C" void pod_launch(void* stream, BenchArgs args)
 {
     pod_transfer<<<args.cores, nullptr, stream>>>(args);
+}
+
+__mix__(1, 2) __global__ __aicore__ void pod_check(BenchArgs a, uint64_t validWords, uint64_t errors)
+{
+#if defined(__NPU_DEVICE__)
+    AscendC::InitSocState();
+    if constexpr (g_coreType == AIV) {
+        bool owner = AscendC::GetSubBlockIdx() == 1;
+        uint32_t core = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+        if (owner) {
+            asc_vf_call<CheckWords>(dim3(kCheckThreads),
+                reinterpret_cast<__gm__ uint32_t*>(a.window + a.half),
+                reinterpret_cast<__gm__ uint32_t*>(validWords), reinterpret_cast<__gm__ uint32_t*>(errors),
+                a.rank, a.stride / 4, 2*a.halfRanks, core, a.cores);
+            PipeBarrier<PIPE_ALL>();
+        }
+        EndBarrier(a, core, owner);
+    }
+#endif
+}
+
+extern "C" void pod_check_async(void* stream, BenchArgs args, uint64_t validWords, uint64_t errors)
+{
+    pod_check<<<args.cores, nullptr, stream>>>(args, validWords, errors);
 }
 
 __mix__(1, 2) __global__ __aicore__ void pod_depths(uint64_t table, uint64_t depths, uint32_t slots)

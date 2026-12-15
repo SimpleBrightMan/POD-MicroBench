@@ -1,6 +1,7 @@
 """Integer traffic model and per-AIC schedules. No accelerator dependencies."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import groupby
 
 EPS = (4, 8, 16, 32, 64)
 SIZES = (1024, 1536, 2048, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 12288)
@@ -15,6 +16,7 @@ CQ_INTERVAL = 8
 RANK_SYNC = "urma-rank-group32"
 HALF_SYNC = "urma-half-group32"
 MTE_SLOTS = (6, 4, 2)
+MTE_ROTATIONS = (8, 16, 32)
 WRITE_TARGETS = (1024, 2048, 4096, 6144, 8192, 10240, 12288)
 LOCAL_URMA = ("urma-mesh", "urma-clos6", "urma-hybrid")
 
@@ -86,6 +88,30 @@ class Span:
     rail: int = 0
     replica: int = 0
     quotas: tuple = (0, 0, 0)
+
+
+def rotation_steps(ep, total, cores):
+    # Identical on every rank, including ranks with no remote payload.
+    # Once each peer fits in a single chunk, all larger steps have the same order.
+    for step in MTE_ROTATIONS:
+        yield step
+        if total <= ep * cores * step:
+            break
+
+
+def rotate_mte(work, step):
+    """Interleave one chunk per nonempty peer without crossing a phase boundary."""
+    result = []
+    for spans in work:
+        chunks = []
+        for _, phase in groupby(spans, key=lambda s: s.phase):
+            peers = list(phase)
+            for offset in range(0, max(s.count for s in peers), step):
+                for s in peers:
+                    if offset < s.count:
+                        chunks.append(replace(s, first=s.first + offset, count=min(step, s.count - offset)))
+        result.append(chunks)
+    return result
 
 
 def schedule(ep, total, rank, cores, mode, batch=16):

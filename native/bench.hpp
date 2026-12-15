@@ -6,7 +6,10 @@ constexpr uint32_t kMaxWqesPerDoorbell = 64;
 constexpr uint32_t kControlLine = 128;
 constexpr uint32_t kEpochBaseLine = 2;  // Lines 0 and 1 hold arrivals and release.
 constexpr uint32_t kInboxBaseLine = kEpochBaseLine + 32;
-constexpr uint32_t kControlBytes = (kInboxBaseLine + 32) * kControlLine;
+// The EP64 half-phase and end-of-launch barriers advance independently.
+constexpr uint32_t kEndEpochLine = kInboxBaseLine + 32;
+constexpr uint32_t kEndInboxLine = kEndEpochLine + 1;
+constexpr uint32_t kControlBytes = (kEndInboxLine + 64) * kControlLine;
 
 struct BenchArgs {
     uint64_t window;       // [source (half bytes), receive]
@@ -30,4 +33,6 @@ struct Span {
 };
 
 extern "C" void pod_launch(void* stream, BenchArgs args);
+constexpr uint32_t kCheckThreads = 128;
+extern "C" void pod_check_async(void* stream, BenchArgs args, uint64_t validWords, uint64_t errors);
 extern "C" void pod_probe(void* stream, uint64_t table, uint64_t depths, uint32_t slots);

@@ -141,6 +141,8 @@ def slot_summary(wb, points):
                [18, 20, 18] + [21] * len(sizes))
     ws["B3"] = "每格显示最高实测带宽和对应槽数。左侧 + 可展开该负载的 6、4、2 槽带宽。"
     ws["B4"] = "＊ 表示仅测了部分槽位。按原始带宽判定，并列时列出全部同值槽位。"
+    if points[0].version >= 2:
+        ws["B5"] = "每档槽数取跨 rank 平均带宽最高的轮转方式。耗时包含全 EP 结束屏障。"
     for col, slots in enumerate(MTE_SLOTS, 2):
         heading(ws, 6, [f"{slots} 槽最快"], start=col, color=SLOT_COLORS[slots])
     heading(ws, 6, ["并列最快"], start=5, color=TIE_COLOR)
@@ -196,6 +198,8 @@ def detail_sheet(wb, points, ep, transport):
                [25, 23, 20] + [14]*max(len(sizes), 9))
     ws["B3"] = "每卡有效发送字节 ÷ 该卡正式轮平均耗时，再取各卡均值。每个分组、门铃设置单列一块。"
     ws["B4"] = "空白为未测。每卡／每 AIV 发射次数显示实测范围。"
+    if points[0].version >= 2:
+        ws["B5"] = "计时包含每次通信结束时的全 EP 屏障。带宽只计实际外发的有效数据。"
     blocks = defaultdict(dict)
     for p in points:
         blocks[p.mode, p.batch, p.slots, p.run].setdefault(p.total, {})[p.size] = p

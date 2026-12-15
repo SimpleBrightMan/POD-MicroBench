@@ -33,6 +33,8 @@ Ascend950 POD 上的 MegaMoE **均衡路由通信微基准**。每个 rank 从�
 
 MTE 默认从每个包长能容纳的最大深度开始。包长或发射次数增加后，带宽相对同轴较小点的最佳值提升不超过 3%，才降一档复测；四槽相对六槽仍未明显变好时再测两槽。`--plateau-pct` 可调阈值，`--mte-slots` 可固定深度。Excel 用紫色标六槽、绿色标四槽、橙色标两槽，交互表选择同一 case 的最佳实测 MTE 槽位。
 
+每个 MTE 槽位内部试验每核连续写 8、16、32 次再轮转 peer。单个 peer 剩余不足一批时写完尾批，EP64 分组模式在各半区内独立轮转。每种不同的发送顺序都连续测 20 次。若每核对每个 peer 的任务已能在一个批次内完成，跳过等价的更大粒度。用全体 rank 的单卡带宽均值选出一个共同的最快粒度，用这一档的完整计时计算极差、筛选后续槽位并生成 Excel。轮转粒度只记录在原始结果中。
+
 ## 构建与运行
 
 离线列矩阵只需 Python 3.9+。运行测试及生成报表时，先在对应 Python 环境安装仓库声明的报表依赖。
@@ -66,7 +68,7 @@ export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29630
 export HCCL_NPU_SOCKET_PORT_RANGE=34000-34127
 export HCCL_HOST_SOCKET_PORT_RANGE=34200-34327
 # 本次 EP8 实测的前置 HCCL all-reduce 后端
-export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_OP_EXPANSION_MODE=AICPU_TS
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096 --verify-only
 torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 4096
 ```
@@ -87,29 +89,35 @@ torchrun --standalone --nproc-per-node=8 bench.py --ep 8 --total 1024 --bytes 40
 
 单机完整运行用 `torchrun --standalone --nproc-per-node=4 bench.py --ep 4`，EP8 将两处 4 改为 8。HCCL 与 Hcomm 可在相同设备 EID 上建链，示例用独立的 HCCL 监听端口范围，供多作业环境按实际空闲端口调整。若已安装的 MegaMoE wheel 需要外部 SHMEM，将匹配的 SDK 设为 `SHMEM_ROOT`，把 `$SHMEM_ROOT/lib` 加入 `LD_LIBRARY_PATH`。要采集设备流水占用，在单独的小矩阵运行中附加 `--mode mte --pipe-profile traces`，这会为每个 rank 保留 Level1 PipeUtilization 导出。
 
-默认性能测试先准备所有任务表、地址表、初始 payload 和 Exp 张量。每个接收 rank 为每个源 rank 保留固定大小的写入区，即使各 rank 进入不同 case，发送方之间的写入区也保持独立。每轮 sweep 中每个 rank 用 HCCL 做一次单元素 FP32 all-reduce，使用同一计算流提交 Exp 和整套通信 kernel。Exp 的输入输出各为 20000 × 30000 个 FP32 元素，共 4.8 GB。框架的 host 下发队列在导入 torch 前通过 `TASK_QUEUE_ENABLE=0` 关闭，以保持 torch 算子与直接 ACL 发射的顺序。
+默认性能测试先准备所有任务表、地址表、初始 payload 和 Exp 张量。每轮 sweep 在计时前将通信序列录入一张 NPU 图。要求 torch_npu 支持 `torch.npu.NPUGraph`，需重新编译 ABI 2 原生扩展。每个 rank 用 HCCL 做一次单元素 FP32 all-reduce，在同一计算流提交 Exp 和整张通信图。Exp 的输入输出各为 20000 × 30000 个 FP32 元素，共 4.8 GB。
 
 ```python
+# 计时前录图，每种候选调度连续发射 20 次
+with record_graph(torch) as (graph, stream):
+    for case in prepared_trials:
+        for _ in range(20):
+            _pod.enqueue(stream, *case)
+
 dist.all_reduce(token, group=hccl_group)
 torch.npu.synchronize()
 for _ in range(20):
     torch.exp(exp_input, out=exp_output)
-for case in prepared_cases:
-    for _ in range(20):
-        _pod.enqueue(*case)  # 一次 pod_transfer 发射
+graph.replay()
 torch.npu.synchronize()
 ```
 
-轮间及 case 间没有显式 H2D/D2H、barrier、计时 event 或 stream/device 同步。每轮 sweep 完成后，由 rank 0 选择并广播下一轮名单。每轮从各 rank 独立的 torch_npu profiler 临时导出目录读取 `kernel_details*.csv` 中 `pod_transfer` 的设备耗时，按本地启动顺序每 20 条取后 10 条，再用 Gloo 收集。同一轮按提交序号匹配，随着整批运行各 rank 的实际开始时间可发生偏移。每个 case 的满批、尾批都在 kernel 内完成；MTE 在返回前排空本核流水，URMA 在返回前 drain 已提交的完成项。
+每次 `pod_transfer` 先排空本核 MTE 流水或 URMA CQ，再由所有 AIV 执行 `SyncAll<true>()`。AIV1 分担向全部其他 rank 写入本轮 epoch 的任务，每个发送 rank 在接收方独占一条缓存行，每条 flag 为 32 B。各核等待本地对应入站 flag 达标，再次 SyncAll 后结束。没有 payload 的核和 rank 也参加。结束屏障使用独立于 EP64 半区同步的控制区。屏障耗时计入带宽分母，分子仅统计 payload。
 
-`--verify-only` 在独立运行中给接收区填入哨兵值，每个 case 发送一次，待所有 rank 完成后 D2H 逐字检查有效行、自收槽和填充区。URMA 在每个 AIV 的 4 KiB UB 中按门铃批次组装 64 B 描述符，MTE3 连续写入 SQ；跨环尾时拆成两次 DataCopy。MTE3 写完成后才敲 SQ doorbell。每 8 条 WQE 及每批尾部请求 CQE，每条队列在本阶段的最后一条 WQE 带 SO，其余带 RO。建链阶段探测各条 SQ/CQ 的深度，容量不足的门限记录为跳过。结果元数据的 `urma_sq_policy` 为 `ub-batch-tail-so`。
+图内相邻调用间没有主机同步、拷贝或逐次下发。整图完成后，核对本地和所有入站 epoch，再从各 rank 的 `kernel_details*.csv` 中读取 `pod_transfer` 设备时长，按顺序每 20 条取后 10 条。Gloo 收集、筛选和广播发生在 sweep 之间。独立的 `--verify-only` 将逐字校验与接收区重置也录入图，校验后额外交换一次 flag；整图完成后统一回读错误记录。
+
+URMA 在每个 AIV 的 4 KiB UB 中按门铃批次组装 64 B 描述符，MTE3 连续写入 SQ，跨环尾时拆成两次 DataCopy。MTE3 写完成后才敲 SQ doorbell。每 8 条 WQE 及每批尾部请求 CQE，每条队列在本阶段的最后一条 WQE 带 SO，其余带 RO。建链阶段探测各条 SQ/CQ 的深度，容量不足的门限记录为跳过。结果元数据的 `urma_sq_policy` 为 `ub-batch-tail-so`。
 
 默认输出到 rank 0 的 `results/ep*-*/`。
 
 | 文件 | 内容 |
 | --- | --- |
-| `run.json` | 核数、拓扑来源、端点端口、队列深度、被跳过的门限、随机种子和 case 顺序 |
-| `cases.jsonl` | 各 rank 的 10 个原始时长、每个通信核的调用次数、按路径分配的 payload 字节、按任务表计算的实际每批条数直方图，以及逐轮的最大值和极差 |
+| `run.json` | 每轮的逻辑 case 数 `count`、实测候选数 `trials`、累计结束轮次 `end_epoch`，以及拓扑、门限和 case 顺序 |
+| `cases.jsonl` | 各 rank 的 10 个原始时长、通信核调用次数、各路径 payload 字节、各批条数、逐轮最大值和极差。MTE 保存入选的 `mte_rotation` 和全部 `rotation_trials`，每档时长按 rank、轮次排列 |
 | `summary.csv` | 每个 case 一行，包括 `mean_card_payload_GBs` 单卡上行带宽、`aggregate_payload_GBs` 聚合带宽、逐轮最慢 rank 时间和极差的均值、门铃数与满批数。 |
 | `COMPLETE` | 本次入选矩阵已结束，列出完成 case 数及因队列容量跳过的模式/门限数 |
 
@@ -141,4 +149,4 @@ python report_xlsx.py "$EP4_RUN" "$EP8_RUN" -o results/EP4-EP8.xlsx
 - **EP64 的两种 MTE 排序。** 32-rank 组是软件调度组，内部仍包含四台八卡机器。两项共用相同的物理链路、字节数、每核任务和 UB 槽数，差异来自 peer 访问顺序和单核阶段边界。
 - **延迟和带宽的适用范围。** 这组均值适合看稳态趋势。正式轮仅 10 次，不能据此估算 P99。若均值差异和逐轮波动接近，可换 seed 重跑整组，保留原始轮次和最慢 rank 身份。生产 MegaMoE 的通信计算重叠、热点拥塞及端口线速需要独立观测。
 
-在 Ascend950DT 上实测了 EP4 和 EP8 的四槽 MTE、纯 fullmesh URMA 和双路径 URMA，并用独立运行校验了短尾和最大负载。EP4/8 的正确性小测各覆盖 T=8/32768、3584 B 及四档门铃门限，共 18 个 case。单元测试另覆盖路由守恒、核分工与时序。WQE 代码来自 [MegaMoE transport](https://github.com/lueelu/DeepEP/blob/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp)，遵循仓内 LICENSE。
+使用 `--pipe-profile traces` 保留设备时间线时，每轮每个 rank 应看到一次通信图异步执行，图内 `pod_transfer` 数量等于 `trials × 20`。检查首末通信 kernel 之间的同步和内存拷贝事件。单元测试另覆盖路由守恒、核分工与时序。WQE 代码来自 [MegaMoE transport](https://github.com/lueelu/DeepEP/blob/f5cb965cd07b982cf3b0b55b8ca9cc4cb0409e21/experiments/megamoe/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp)，遵循仓内 LICENSE。
